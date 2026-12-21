@@ -52,7 +52,7 @@ func startSystem(t *testing.T) *system {
 	order.NewService(orders).RegisterRoutes(mux)
 	s.api = mux
 
-	kafka, err := platform.NewKafka([]string{broker.Addr})
+	kafka, err := platform.NewKafka(platform.KafkaConfig{Brokers: []string{broker.Addr}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func startSystem(t *testing.T) *system {
 func (s *system) startConsumer(t *testing.T, group string) {
 	t.Helper()
 	s.consumerMetrics = prometheus.NewRegistry()
-	consumer, err := processor.NewConsumer([]string{s.broker.Addr}, group+"-"+s.topic, s.topic,
+	consumer, err := processor.NewConsumer(platform.KafkaConfig{Brokers: []string{s.broker.Addr}}, group+"-"+s.topic, s.topic,
 		processor.NewProjection(s.view), s.consumerMetrics)
 	if err != nil {
 		t.Fatal(err)
@@ -196,7 +196,7 @@ func TestOrdersAcceptedDuringKafkaOutageAreDelivered(t *testing.T) {
 func TestPublishingToFrozenBrokerTimesOut(t *testing.T) {
 	broker := testkit.Kafka(t)
 	topic := broker.CreateTopic(t)
-	kafka, err := platform.NewKafka([]string{broker.Addr})
+	kafka, err := platform.NewKafka(platform.KafkaConfig{Brokers: []string{broker.Addr}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,6 +281,9 @@ func TestOffsetIsCommittedOnlyAfterTheEventIsApplied(t *testing.T) {
 	if n := committed(); n != 1 {
 		t.Errorf("%d offsets committed while the second event is not applied, want 1", n)
 	}
+	if lag := s.metric(t, "processor_lag_messages", ""); lag != 1 {
+		t.Errorf("lag = %d while one event is not applied, want 1", lag)
+	}
 	if _, err := s.view.Exec(t.Context(), "ALTER TABLE order_stats DROP CONSTRAINT broken"); err != nil {
 		t.Fatal(err)
 	}
@@ -342,17 +345,15 @@ func TestRedeliveredTopicChangesNothing(t *testing.T) {
 	}
 }
 
-// metric reads a counter of the consumer; label is empty if it has none.
+// metric reads a counter or gauge of the consumer; label is empty if it has none.
 func (s *system) metric(t *testing.T, name, label string) int {
 	t.Helper()
-	families, err := s.consumerMetrics.Gather()
-	if err != nil {
-		t.Fatal(err)
-	}
+	// The lag is unknown until the group exists; the other metrics are returned.
+	families, _ := s.consumerMetrics.Gather()
 	for _, family := range families {
 		for _, metric := range family.GetMetric() {
 			if family.GetName() == name && (label == "" || metric.GetLabel()[0].GetValue() == label) {
-				return int(metric.GetCounter().GetValue())
+				return int(metric.GetCounter().GetValue() + metric.GetGauge().GetValue())
 			}
 		}
 	}

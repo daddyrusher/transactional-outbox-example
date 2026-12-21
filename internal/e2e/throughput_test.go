@@ -19,7 +19,7 @@ func BenchmarkRelay(b *testing.B) {
 	broker := testkit.Kafka(b)
 	topic := broker.CreateTopic(b)
 	pool := testkit.Postgres(b, migrations.Orders())
-	kafka, err := platform.NewKafka([]string{broker.Addr})
+	kafka, err := platform.NewKafka(platform.KafkaConfig{Brokers: []string{broker.Addr}})
 	if err != nil {
 		b.Fatal(err)
 	}

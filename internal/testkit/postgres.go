@@ -55,10 +55,13 @@ func Postgres(t testing.TB, migrations fs.FS) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	dbURL.Path = "/" + name
-	pool, err := platform.OpenPostgres(ctx, dbURL.String(), migrations)
+	pool, err := platform.OpenPostgres(ctx, dbURL.String(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
+	if err := platform.Migrate(ctx, pool, migrations); err != nil {
+		t.Fatal(err)
+	}
 	return pool
 }

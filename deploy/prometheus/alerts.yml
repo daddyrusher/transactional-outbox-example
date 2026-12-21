@@ -21,6 +21,11 @@ groups:
         annotations:
           summary: order-processor keeps failing on a message
           description: Its database is unavailable or an event cannot be applied and blocks the ones behind it.
+      - alert: ProcessorLagging
+        expr: max(processor_lag_messages) > 1000
+        for: 10m
+        annotations:
+          summary: order-processor does not keep up with the topic
       # A dead service exports no backlog, so OutboxStalled would stay silent.
       - alert: ServiceDown
         expr: up == 0
