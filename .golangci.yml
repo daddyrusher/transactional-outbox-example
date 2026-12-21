@@ -1,0 +1,22 @@
+version: "2"
+linters:
+  enable:
+    - bodyclose
+    - contextcheck
+    - errorlint
+    - gosec
+    - misspell
+    - noctx
+    - sqlclosecheck
+    - unconvert
+    - unparam
+  exclusions:
+    rules:
+      - text: G404 # jitter does not need a cryptographic generator
+        linters: [gosec]
+      - path: internal/testkit
+        linters: [gosec]
+formatters:
+  enable:
+    - gofmt
+    - goimports

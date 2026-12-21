@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: order-service
+    static_configs:
+      - targets: ['order-service:8080']
+  - job_name: order-processor
+    static_configs:
+      - targets: ['order-processor:8081']
+
+rule_files:
+  - alerts.yml
