@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# For smoke.sh: everything in one kind cluster, dependencies included.
+namespace: orders
+resources:
+  - ../../base
+images:
+  - { name: order-service, newName: order-service, newTag: local }
+  - { name: order-processor, newName: order-processor, newTag: local }
+configMapGenerator:
+  - name: order-service
+    literals:
+      - KAFKA_BROKERS=kafka.infra:9092
+      - OIDC_ISSUER=http://localhost:18082/default
+      - OIDC_AUDIENCE=orders
+      - OIDC_JWKS_URL=http://oidc.infra:8080/default/jwks
+  - name: order-processor
+    literals:
+      - KAFKA_BROKERS=kafka.infra:9092

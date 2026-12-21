@@ -1,0 +1,83 @@
+# Throwaway dependencies without storage, replication or passwords worth keeping.
+apiVersion: v1
+kind: Namespace
+metadata: { name: infra }
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: orders
+  labels: { pod-security.kubernetes.io/enforce: restricted }
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: postgres, namespace: infra, labels: { app: postgres } }
+spec:
+  containers:
+    - name: postgres
+      image: postgres:18.7-alpine
+      env:
+        - { name: POSTGRES_USER, value: demo }
+        - { name: POSTGRES_PASSWORD, value: demo }
+        - { name: POSTGRES_DB, value: orders }
+      volumeMounts: [{ name: init, mountPath: /docker-entrypoint-initdb.d }]
+      readinessProbe:
+        exec: { command: [pg_isready, -h, 127.0.0.1, -U, demo, -d, processor] }
+        periodSeconds: 2
+  volumes:
+    - name: init
+      configMap: { name: postgres-init }
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: kafka, namespace: infra, labels: { app: kafka } }
+spec:
+  enableServiceLinks: false # KAFKA_PORT and the like would be taken for settings
+  containers:
+    - name: kafka
+      image: apache/kafka:4.4.0
+      env:
+        - { name: KAFKA_NODE_ID, value: "1" }
+        - { name: KAFKA_PROCESS_ROLES, value: "broker,controller" }
+        - { name: KAFKA_LISTENERS, value: "PLAINTEXT://:9092,CONTROLLER://:9093" }
+        - { name: KAFKA_ADVERTISED_LISTENERS, value: "PLAINTEXT://kafka.infra:9092" }
+        - { name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP, value: "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT" }
+        - { name: KAFKA_CONTROLLER_LISTENER_NAMES, value: CONTROLLER }
+        - { name: KAFKA_CONTROLLER_QUORUM_VOTERS, value: "1@localhost:9093" }
+        - { name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR, value: "1" }
+        - { name: KAFKA_AUTO_CREATE_TOPICS_ENABLE, value: "false" }
+      readinessProbe:
+        tcpSocket: { port: 9092 }
+        periodSeconds: 2
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: oidc, namespace: infra, labels: { app: oidc } }
+spec:
+  containers:
+    - name: oidc
+      image: ghcr.io/navikt/mock-oauth2-server:8.1.0
+      readinessProbe:
+        httpGet: { path: /isalive, port: 8080 }
+        periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata: { name: postgres, namespace: infra }
+spec:
+  selector: { app: postgres }
+  ports: [{ port: 5432 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: kafka, namespace: infra }
+spec:
+  selector: { app: kafka }
+  ports: [{ port: 9092 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: oidc, namespace: infra }
+spec:
+  selector: { app: oidc }
+  ports: [{ port: 8080 }]

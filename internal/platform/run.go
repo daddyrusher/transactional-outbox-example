@@ -44,19 +44,38 @@ func Main(p Program) {
 }
 
 func (p Program) main() error {
-	cfg, err := LoadConfig(p.HTTPAddr)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	switch command := strings.Join(os.Args[1:], " "); command {
+	case "":
+		return p.serve(ctx)
+	case "migrate":
+		return p.migrate(ctx)
+	case "healthcheck":
+		return CheckHealth(ctx, httpAddr(p.HTTPAddr))
+	default:
+		return fmt.Errorf("unknown command %q", command)
+	}
+}
+
+func (p Program) migrate(ctx context.Context) error {
+	var env Env
+	url := env.Require("DATABASE_URL")
+	if err := env.Err(); err != nil {
+		return err
+	}
+	pool, err := OpenPostgres(ctx, url, 0)
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	command := strings.Join(os.Args[1:], " ")
-	switch command {
-	case "", "migrate":
-	case "healthcheck":
-		return CheckHealth(ctx, cfg.HTTPAddr)
-	default:
-		return fmt.Errorf("unknown command %q", command)
+	defer pool.Close()
+	return Migrate(ctx, pool, p.Migrations)
+}
+
+func (p Program) serve(ctx context.Context) error {
+	cfg, err := LoadConfig(p.HTTPAddr)
+	if err != nil {
+		return err
 	}
 
 	stopTracing, err := SetupTracing(ctx, p.Name)
@@ -76,9 +95,6 @@ func (p Program) main() error {
 		return err
 	}
 	defer pool.Close()
-	if command == "migrate" {
-		return Migrate(ctx, pool, p.Migrations)
-	}
 	if err := CheckSchema(ctx, pool, p.Migrations); err != nil {
 		return fmt.Errorf("check schema: %w", err)
 	}
