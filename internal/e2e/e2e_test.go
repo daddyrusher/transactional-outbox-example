@@ -80,7 +80,7 @@ func runInBackground(t *testing.T, run func(context.Context)) (stop func()) {
 	return stop
 }
 
-func (s *system) post(t *testing.T, ctx context.Context, path, body string) (id string) {
+func (s *system) post(ctx context.Context, t *testing.T, path, body string) (id string) {
 	t.Helper()
 	rec := httptest.NewRecorder()
 	s.api.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(body)))
@@ -96,7 +96,7 @@ func (s *system) post(t *testing.T, ctx context.Context, path, body string) (id 
 
 func (s *system) createOrder(t *testing.T) string {
 	t.Helper()
-	return s.post(t, context.Background(), "/orders", `{"customer_id":"alice","total_cents":1500}`)
+	return s.post(t.Context(), t, "/orders", `{"customer_id":"alice","total_cents":1500}`)
 }
 
 func (s *system) count(t *testing.T, query string, args ...any) int {
@@ -124,7 +124,7 @@ func TestOrdersReachTheProjectionInFinalState(t *testing.T) {
 	const orders = 20
 	for range orders {
 		id := s.createOrder(t)
-		s.post(t, context.Background(), "/orders/"+id+"/cancel", "")
+		s.post(t.Context(), t, "/orders/"+id+"/cancel", "")
 	}
 
 	eventually(t, "every event is processed", func() bool { return s.count(t, "SELECT count(*) FROM inbox") == 2*orders })
@@ -140,7 +140,7 @@ func TestTopicKeepsTheOrderOfEachOrdersEvents(t *testing.T) {
 	const orders = 20
 	for range orders {
 		id := s.createOrder(t)
-		s.post(t, context.Background(), "/orders/"+id+"/cancel", "")
+		s.post(t.Context(), t, "/orders/"+id+"/cancel", "")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -267,7 +267,7 @@ func TestTraceSpansTheOutbox(t *testing.T) {
 	s := startSystem(t)
 
 	ctx, request := provider.Tracer("test").Start(context.Background(), "request")
-	s.post(t, ctx, "/orders", `{"customer_id":"alice","total_cents":1500}`)
+	s.post(ctx, t, "/orders", `{"customer_id":"alice","total_cents":1500}`)
 	request.End()
 
 	eventually(t, "the consumer's span joins the request's trace", func() bool {
