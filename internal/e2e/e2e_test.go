@@ -1,0 +1,281 @@
+// Package e2e tests the whole path of an order event: HTTP, Postgres, relay,
+// Kafka, consumer, Postgres. Tests share a broker that one of them pauses, so
+// they do not run in parallel.
+package e2e
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"github.com/daddyrusher/transactional-outbox-example/internal/order"
+	"github.com/daddyrusher/transactional-outbox-example/internal/orderevent"
+	"github.com/daddyrusher/transactional-outbox-example/internal/outbox"
+	"github.com/daddyrusher/transactional-outbox-example/internal/platform"
+	"github.com/daddyrusher/transactional-outbox-example/internal/processor"
+	"github.com/daddyrusher/transactional-outbox-example/internal/testkit"
+	"github.com/daddyrusher/transactional-outbox-example/migrations"
+)
+
+type system struct {
+	broker *testkit.Broker
+	topic  string
+	api    http.Handler
+	view   *pgxpool.Pool
+
+	stopConsumer func()
+}
+
+func startSystem(t *testing.T) *system {
+	t.Helper()
+	broker := testkit.Kafka(t)
+	s := &system{broker: broker, topic: broker.CreateTopic(t), view: testkit.Postgres(t, migrations.Processor())}
+
+	orders := testkit.Postgres(t, migrations.Orders())
+	mux := http.NewServeMux()
+	order.NewService(orders).RegisterRoutes(mux)
+	s.api = mux
+
+	kafka, err := platform.NewKafka([]string{broker.Addr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(kafka.Close)
+	cfg := outbox.DefaultConfig()
+	cfg.PollInterval, cfg.BatchTimeout, cfg.MaxBackoff = 20*time.Millisecond, 2*time.Second, 200*time.Millisecond
+	relay := outbox.NewRelay(orders, outbox.NewKafkaPublisher(kafka.Client, s.topic), cfg, prometheus.NewRegistry())
+	runInBackground(t, relay.Run)
+	s.startConsumer(t)
+	return s
+}
+
+func (s *system) startConsumer(t *testing.T) {
+	t.Helper()
+	consumer, err := processor.NewConsumer([]string{s.broker.Addr}, "group-"+s.topic, s.topic,
+		processor.NewProjection(s.view), prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.stopConsumer = runInBackground(t, consumer.Run)
+}
+
+func runInBackground(t *testing.T, run func(context.Context)) (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); run(ctx) }()
+	stop = func() { cancel(); <-done }
+	t.Cleanup(stop)
+	return stop
+}
+
+func (s *system) post(t *testing.T, ctx context.Context, path, body string) (id string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s.api.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(body)))
+	if rec.Code >= 300 {
+		t.Fatalf("POST %s: %d %s", path, rec.Code, rec.Body)
+	}
+	var o struct{ ID string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &o); err != nil {
+		t.Fatal(err)
+	}
+	return o.ID
+}
+
+func (s *system) createOrder(t *testing.T) string {
+	t.Helper()
+	return s.post(t, context.Background(), "/orders", `{"customer_id":"alice","total_cents":1500}`)
+}
+
+func (s *system) count(t *testing.T, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := s.view.QueryRow(context.Background(), query, args...).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func eventually(t *testing.T, what string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(40 * time.Second)
+	for !condition() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting until %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestOrdersReachTheProjectionInFinalState(t *testing.T) {
+	s := startSystem(t)
+	const orders = 20
+	for range orders {
+		id := s.createOrder(t)
+		s.post(t, context.Background(), "/orders/"+id+"/cancel", "")
+	}
+
+	eventually(t, "every event is processed", func() bool { return s.count(t, "SELECT count(*) FROM inbox") == 2*orders })
+	if n := s.count(t, "SELECT count(*) FROM order_view WHERE status = 'cancelled' AND version = 2"); n != orders {
+		t.Errorf("%d orders are cancelled, want %d", n, orders)
+	}
+}
+
+// The projection would hide a wrong order behind its version check, so this
+// test reads the topic itself.
+func TestTopicKeepsTheOrderOfEachOrdersEvents(t *testing.T) {
+	s := startSystem(t)
+	const orders = 20
+	for range orders {
+		id := s.createOrder(t)
+		s.post(t, context.Background(), "/orders/"+id+"/cancel", "")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client, err := kgo.NewClient(kgo.SeedBrokers(s.broker.Addr), kgo.ConsumeTopics(s.topic), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	last := map[string]int32{}
+	for read := 0; read < 2*orders; {
+		fetches := client.PollFetches(ctx)
+		if err := fetches.Err0(); err != nil {
+			t.Fatalf("read topic: %v", err)
+		}
+		for _, r := range fetches.Records() {
+			read++
+			e, err := orderevent.Decode(r.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if e.Version != last[string(r.Key)]+1 {
+				t.Errorf("order %s: version %d follows %d", r.Key, e.Version, last[string(r.Key)])
+			}
+			last[string(r.Key)] = e.Version
+		}
+	}
+}
+
+func TestOrdersAcceptedDuringKafkaOutageAreDelivered(t *testing.T) {
+	s := startSystem(t)
+	before := s.createOrder(t)
+	eventually(t, "the system works", func() bool {
+		return s.count(t, "SELECT count(*) FROM order_view WHERE order_id = $1", before) == 1
+	})
+
+	s.broker.Pause(t)
+	resumed := false
+	defer func() {
+		if !resumed {
+			s.broker.Resume(t)
+		}
+	}()
+	for range 5 {
+		s.createOrder(t)
+	}
+	time.Sleep(3 * time.Second) // longer than the batch timeout: publication fails at least once
+	if n := s.count(t, "SELECT count(*) FROM order_view"); n != 1 {
+		t.Fatalf("%d orders delivered during the outage, want 1", n)
+	}
+	s.broker.Resume(t)
+	resumed = true
+
+	eventually(t, "every order is delivered", func() bool { return s.count(t, "SELECT count(*) FROM order_view") == 6 })
+	if n := s.count(t, "SELECT events::int FROM order_stats WHERE event_type = 'OrderCreated'"); n != 6 {
+		t.Errorf("counted %d created orders, want 6", n)
+	}
+}
+
+func TestUnreadableMessageDoesNotBlockTheOnesBehindIt(t *testing.T) {
+	s := startSystem(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client, err := kgo.NewClient(kgo.SeedBrokers(s.broker.Addr), kgo.RecordPartitioner(kgo.ManualPartitioner()),
+		kgo.ConsumeTopics(orderevent.DeadLetterTopic(s.topic)), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	for partition := range int32(3) {
+		if err := client.ProduceSync(ctx, &kgo.Record{Topic: s.topic, Partition: partition, Value: []byte("garbage")}).FirstErr(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	id := s.createOrder(t)
+
+	eventually(t, "the order behind the garbage is delivered", func() bool {
+		return s.count(t, "SELECT count(*) FROM order_view WHERE order_id = $1", id) == 1
+	})
+	dead := 0
+	for dead < 3 {
+		fetches := client.PollFetches(ctx)
+		if err := fetches.Err0(); err != nil {
+			t.Fatalf("read dead letters: %v", err)
+		}
+		for _, r := range fetches.Records() {
+			dead++
+			if string(r.Value) != "garbage" {
+				t.Errorf("dead letter = %q, want the original message", r.Value)
+			}
+		}
+	}
+}
+
+func TestConsumerResumesWhereItStopped(t *testing.T) {
+	s := startSystem(t)
+	first := s.createOrder(t)
+	delivered := func(id string) func() bool {
+		return func() bool { return s.count(t, "SELECT count(*) FROM order_view WHERE order_id = $1", id) == 1 }
+	}
+	eventually(t, "the first order is delivered", delivered(first))
+
+	s.stopConsumer()
+	second := s.createOrder(t)
+	s.startConsumer(t)
+
+	eventually(t, "the order created meanwhile is delivered", delivered(second))
+	if n := s.count(t, "SELECT events::int FROM order_stats WHERE event_type = 'OrderCreated'"); n != 2 {
+		t.Errorf("counted %d created orders, want 2", n)
+	}
+}
+
+func TestTraceSpansTheOutbox(t *testing.T) {
+	spans := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
+	previousProvider, previousPropagator := otel.GetTracerProvider(), otel.GetTextMapPropagator()
+	otel.SetTracerProvider(provider)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousProvider)
+		otel.SetTextMapPropagator(previousPropagator)
+	})
+	s := startSystem(t)
+
+	ctx, request := provider.Tracer("test").Start(context.Background(), "request")
+	s.post(t, ctx, "/orders", `{"customer_id":"alice","total_cents":1500}`)
+	request.End()
+
+	eventually(t, "the consumer's span joins the request's trace", func() bool {
+		for _, span := range spans.Ended() {
+			if span.SpanContext().TraceID() == request.SpanContext().TraceID() && strings.HasSuffix(span.Name(), " process") {
+				return true
+			}
+		}
+		return false
+	})
+}
