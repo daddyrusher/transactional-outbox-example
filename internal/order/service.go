@@ -3,6 +3,7 @@ package order
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -44,6 +45,39 @@ func (s *Service) Create(ctx context.Context, customerID string, totalCents int6
 	if err != nil {
 		return Order{}, fmt.Errorf("create order: %w", err)
 	}
+	return o, nil
+}
+
+// Cancel cancels an order. It returns ErrNotFound or ErrAlreadyCancelled if
+// there is nothing to cancel.
+func (s *Service) Cancel(ctx context.Context, id uuid.UUID) (Order, error) {
+	var o Order
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		// The row lock serialises changes of one order, and with them the
+		// positions of its events in the outbox.
+		err := tx.QueryRow(ctx, `
+			SELECT id, customer_id, total_cents, status, version, created_at, updated_at
+			FROM orders WHERE id = $1 FOR UPDATE`, id).
+			Scan(&o.ID, &o.CustomerID, &o.TotalCents, &o.Status, &o.version, &o.CreatedAt, &o.UpdatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if err := o.cancel(now()); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "UPDATE orders SET status = $2, version = $3, updated_at = $4 WHERE id = $1",
+			o.ID, o.Status, o.version, o.UpdatedAt); err != nil {
+			return err
+		}
+		return record(ctx, tx, orderevent.Cancelled, o)
+	})
+	if err != nil {
+		return Order{}, fmt.Errorf("cancel order: %w", err)
+	}
+	o.CreatedAt = o.CreatedAt.UTC()
 	return o, nil
 }
 

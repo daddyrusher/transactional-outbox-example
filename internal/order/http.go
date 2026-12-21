@@ -6,6 +6,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+
+	"github.com/google/uuid"
 )
 
 const maxBodyBytes = 16 << 10
@@ -13,6 +15,7 @@ const maxBodyBytes = 16 << 10
 // RegisterRoutes adds the order endpoints to mux.
 func (s *Service) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /orders", s.handleCreate)
+	mux.HandleFunc("POST /orders/{id}/cancel", s.handleCancel)
 }
 
 func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
@@ -39,6 +42,20 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, o)
 }
 
+func (s *Service) handleCancel(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeError(w, r, ErrNotFound) // no order can have such an ID
+		return
+	}
+	o, err := s.Cancel(r.Context(), id)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, o)
+}
+
 type errorResponse struct {
 	Error string `json:"error"`
 }
@@ -47,6 +64,10 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, ErrInvalid):
 		writeJSON(w, http.StatusBadRequest, errorResponse{err.Error()})
+	case errors.Is(err, ErrNotFound):
+		writeJSON(w, http.StatusNotFound, errorResponse{ErrNotFound.Error()})
+	case errors.Is(err, ErrAlreadyCancelled):
+		writeJSON(w, http.StatusConflict, errorResponse{ErrAlreadyCancelled.Error()})
 	default:
 		slog.ErrorContext(r.Context(), "request failed", "method", r.Method, "path", r.URL.Path, "error", err)
 		writeJSON(w, http.StatusInternalServerError, errorResponse{"internal error"})
