@@ -3,6 +3,7 @@ package order
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -42,7 +43,7 @@ type Order struct {
 func newOrder(customerID string, totalCents int64, now time.Time) (Order, error) {
 	switch {
 	case customerID == "" || utf8.RuneCountInString(customerID) > maxCustomerIDLength:
-		return Order{}, invalid("customer_id must be 1 to 100 characters long")
+		return Order{}, invalid(fmt.Sprintf("customer_id must be 1 to %d characters long", maxCustomerIDLength))
 	case strings.ContainsRune(customerID, 0):
 		return Order{}, invalid("customer_id must not contain null characters")
 	case totalCents <= 0:

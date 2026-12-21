@@ -21,6 +21,7 @@ const (
 	initialBackoff  = 100 * time.Millisecond
 	cleanupBatch    = 1000
 	cleanupDeadline = 10 * time.Second
+	databaseTimeout = 5 * time.Second
 )
 
 // Publisher hands events over to a message broker.
@@ -35,10 +36,10 @@ type Publisher interface {
 type Config struct {
 	BatchSize    int
 	PollInterval time.Duration
-	// BatchTimeout bounds one batch from reading to marking it published, and
-	// therefore also how long a transaction stays open and shutdown takes.
-	BatchTimeout time.Duration
-	MaxBackoff   time.Duration
+	// PublishTimeout bounds the wait for the broker. A batch, and with it the
+	// open transaction and shutdown, takes at most databaseTimeout longer.
+	PublishTimeout time.Duration
+	MaxBackoff     time.Duration
 	// Retention is how long published events are kept for investigation.
 	Retention       time.Duration
 	CleanupInterval time.Duration
@@ -48,7 +49,7 @@ func DefaultConfig() Config {
 	return Config{
 		BatchSize:       100,
 		PollInterval:    500 * time.Millisecond,
-		BatchTimeout:    15 * time.Second,
+		PublishTimeout:  10 * time.Second,
 		MaxBackoff:      30 * time.Second,
 		Retention:       24 * time.Hour,
 		CleanupInterval: time.Minute,
@@ -80,7 +81,7 @@ func NewRelay(pool *pgxpool.Pool, publisher Publisher, cfg Config, registry prom
 		}),
 		failures: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "outbox_failed_batches_total",
-			Help: "Batches that failed and will be repeated.",
+			Help: "Failed attempts to read, publish or mark a batch; each is repeated.",
 		}),
 	}
 	registry.MustRegister(r.published, r.failures, newBacklogCollector(pool))
@@ -120,13 +121,13 @@ func (r *Relay) publishLoop(ctx context.Context) {
 // publishBatch publishes the oldest pending events and returns their number,
 // which is zero if another replica is publishing.
 //
-// The lock lives as long as the transaction. Should the database connection
-// break mid-publication, another replica may start on the same batch before the
-// broker has seen the end of ours: consumers must tolerate repeated events and
-// events older than the ones they have already seen.
+// The lock lives as long as the transaction. If the database connection breaks
+// mid-publication, or the broker acts on a request after we gave up waiting, the
+// batch may be published again before the first attempt lands: consumers must
+// tolerate repeated events and events older than the ones they have seen.
 func (r *Relay) publishBatch(ctx context.Context) (int, error) {
 	// Abandoning a batch halfway on shutdown would only cause duplicates.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.BatchTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.PublishTimeout+databaseTimeout)
 	defer cancel()
 
 	var published int
@@ -146,7 +147,10 @@ func (r *Relay) publishBatch(ctx context.Context) (int, error) {
 		if len(batch) == 0 {
 			return nil
 		}
-		if err := r.publisher.Publish(ctx, batch); err != nil {
+		// Its own deadline leaves time to record a success that came late.
+		publishCtx, cancel := context.WithTimeout(ctx, r.cfg.PublishTimeout)
+		defer cancel()
+		if err := r.publisher.Publish(publishCtx, batch); err != nil {
 			return fmt.Errorf("publish: %w", err)
 		}
 		if _, err := tx.Exec(ctx, "UPDATE outbox SET published_at = clock_timestamp() WHERE id = ANY($1)", ids); err != nil {

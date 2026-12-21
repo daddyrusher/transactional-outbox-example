@@ -19,6 +19,10 @@ func NewKafka(brokers []string, opts ...kgo.Opt) (*Kafka, error) {
 	tracer := kotel.NewTracer()
 	client, err := kgo.NewClient(append([]kgo.Opt{
 		kgo.SeedBrokers(brokers...),
+		// Otherwise a request already sent to a broker that stopped answering
+		// ignores its deadline. A request given up on may still take effect
+		// later; consumers already tolerate such duplicates.
+		kgo.AllowIdempotentProduceCancellation(),
 		kgo.WithHooks(kotel.NewKotel(kotel.WithTracer(tracer)).Hooks()...),
 	}, opts...)...)
 	if err != nil {

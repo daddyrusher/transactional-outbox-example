@@ -72,26 +72,15 @@ func (b *broker) stats() (attempts, maxActive int) {
 var testConfig = outbox.Config{
 	BatchSize:       3,
 	PollInterval:    5 * time.Millisecond,
-	BatchTimeout:    5 * time.Second,
+	PublishTimeout:  5 * time.Second,
 	MaxBackoff:      20 * time.Millisecond,
 	Retention:       time.Hour,
 	CleanupInterval: 10 * time.Millisecond,
 }
 
-// startRelay runs a relay until the test ends or stop is called; stop returns
-// once Run has returned.
 func startRelay(t *testing.T, pool *pgxpool.Pool, p outbox.Publisher, cfg outbox.Config) (stop func()) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	relay := outbox.NewRelay(pool, p, cfg, prometheus.NewRegistry())
-	go func() {
-		defer close(done)
-		relay.Run(ctx)
-	}()
-	stop = func() { cancel(); <-done }
-	t.Cleanup(stop)
-	return stop
+	return testkit.Start(t, outbox.NewRelay(pool, p, cfg, prometheus.NewRegistry()).Run)
 }
 
 func appendEvents(t *testing.T, pool *pgxpool.Pool, n int) []uuid.UUID {
@@ -121,17 +110,6 @@ func countRows(t *testing.T, pool *pgxpool.Pool, where string) int {
 	return n
 }
 
-func eventually(t *testing.T, what string, condition func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for !condition() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting until %s", what)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
 func TestRelayPublishesEveryEventOnceInOrder(t *testing.T) {
 	t.Parallel()
 	pool, b := testkit.Postgres(t, migrations.Orders()), &broker{}
@@ -139,7 +117,7 @@ func TestRelayPublishesEveryEventOnceInOrder(t *testing.T) {
 
 	startRelay(t, pool, b, testConfig)
 
-	eventually(t, "all events are marked published", func() bool { return countRows(t, pool, "published_at IS NULL") == 0 })
+	testkit.Eventually(t, "all events are marked published", func() bool { return countRows(t, pool, "published_at IS NULL") == 0 })
 	if got := b.received(); !slices.Equal(got, want) {
 		t.Errorf("published %v, want %v", got, want)
 	}
@@ -151,14 +129,14 @@ func TestRelayLosesNothingWhileBrokerIsDown(t *testing.T) {
 	b.setFail(func([]outbox.Event) (int, error) { return 0, errors.New("broker is down") })
 	want := appendEvents(t, pool, 5)
 	startRelay(t, pool, b, testConfig)
-	eventually(t, "publication was retried", func() bool { n, _ := b.stats(); return n >= 3 })
+	testkit.Eventually(t, "publication was retried", func() bool { n, _ := b.stats(); return n >= 3 })
 	if n := countRows(t, pool, "published_at IS NOT NULL"); n != 0 {
 		t.Fatalf("%d events marked published while the broker was down", n)
 	}
 
 	b.setFail(nil)
 
-	eventually(t, "all events are marked published", func() bool { return countRows(t, pool, "published_at IS NULL") == 0 })
+	testkit.Eventually(t, "all events are marked published", func() bool { return countRows(t, pool, "published_at IS NULL") == 0 })
 	if got := b.received(); !slices.Equal(got, want) {
 		t.Errorf("published %v, want %v", got, want)
 	}
@@ -179,7 +157,7 @@ func TestPartlyAcceptedBatchIsRepeatedInOrder(t *testing.T) {
 
 	startRelay(t, pool, b, testConfig)
 
-	eventually(t, "all events are marked published", func() bool { return countRows(t, pool, "published_at IS NULL") == 0 })
+	testkit.Eventually(t, "all events are marked published", func() bool { return countRows(t, pool, "published_at IS NULL") == 0 })
 	want := []uuid.UUID{ids[0], ids[0], ids[1], ids[2]}
 	if got := b.received(); !slices.Equal(got, want) {
 		t.Errorf("published %v, want %v", got, want)
@@ -195,7 +173,7 @@ func TestOnlyOneReplicaPublishesAtATime(t *testing.T) {
 		startRelay(t, pool, b, testConfig)
 	}
 
-	eventually(t, "all events are marked published", func() bool { return countRows(t, pool, "published_at IS NULL") == 0 })
+	testkit.Eventually(t, "all events are marked published", func() bool { return countRows(t, pool, "published_at IS NULL") == 0 })
 	if _, maxActive := b.stats(); maxActive != 1 {
 		t.Errorf("%d replicas published concurrently", maxActive)
 	}
@@ -210,12 +188,12 @@ func TestStandbyTakesOverWhenActiveReplicaStops(t *testing.T) {
 	stopFirst := startRelay(t, pool, b, testConfig)
 	startRelay(t, pool, b, testConfig)
 	first := appendEvents(t, pool, 1)
-	eventually(t, "the first event is published", func() bool { return len(b.received()) == 1 })
+	testkit.Eventually(t, "the first event is published", func() bool { return len(b.received()) == 1 })
 
 	stopFirst()
 	second := appendEvents(t, pool, 1)
 
-	eventually(t, "the second event is published", func() bool { return len(b.received()) == 2 })
+	testkit.Eventually(t, "the second event is published", func() bool { return len(b.received()) == 2 })
 	if got := b.received(); !slices.Equal(got, append(first, second...)) {
 		t.Errorf("published %v", got)
 	}
@@ -226,12 +204,53 @@ func TestStoppingRelayFinishesTheBatchInFlight(t *testing.T) {
 	pool, b := testkit.Postgres(t, migrations.Orders()), &broker{delay: 200 * time.Millisecond}
 	appendEvents(t, pool, 1)
 	stop := startRelay(t, pool, b, testConfig)
-	eventually(t, "publication has started", func() bool { return len(b.received()) == 1 })
+	testkit.Eventually(t, "publication has started", func() bool { return len(b.received()) == 1 })
 
 	stop()
 
 	if n := countRows(t, pool, "published_at IS NOT NULL"); n != 1 {
 		t.Error("the event was published but not marked, so it will be published again")
+	}
+}
+
+func TestSlowlyAcceptedBatchIsNotRepeated(t *testing.T) {
+	t.Parallel()
+	pool, b := testkit.Postgres(t, migrations.Orders()), &broker{delay: 300 * time.Millisecond}
+	cfg := testConfig
+	cfg.PublishTimeout = 100 * time.Millisecond // the broker answers late, but it does accept
+	appendEvents(t, pool, 1)
+
+	startRelay(t, pool, b, cfg)
+
+	testkit.Eventually(t, "the event is marked published", func() bool { return countRows(t, pool, "published_at IS NULL") == 0 })
+	if n := len(b.received()); n != 1 {
+		t.Errorf("published %d times, want 1", n)
+	}
+}
+
+func TestLosingDatabaseMidPublicationRepeatsTheBatch(t *testing.T) {
+	t.Parallel()
+	pool, b := testkit.Postgres(t, migrations.Orders()), &broker{}
+	severed := false
+	b.setFail(func(batch []outbox.Event) (int, error) {
+		if !severed {
+			severed = true
+			_, err := pool.Exec(context.Background(), `
+				SELECT pg_terminate_backend(pid) FROM pg_locks
+				WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)
+			if err != nil {
+				t.Error(err)
+			}
+		}
+		return len(batch), nil
+	})
+	ids := appendEvents(t, pool, 2)
+
+	startRelay(t, pool, b, testConfig)
+
+	testkit.Eventually(t, "all events are marked published", func() bool { return countRows(t, pool, "published_at IS NULL") == 0 })
+	if got, want := b.received(), slices.Concat(ids, ids); !slices.Equal(got, want) {
+		t.Errorf("published %v, want %v", got, want)
 	}
 }
 
@@ -250,7 +269,7 @@ func TestOnlyExpiredPublishedEventsAreDeleted(t *testing.T) {
 
 	startRelay(t, pool, b, testConfig)
 
-	eventually(t, "expired events are deleted", func() bool { return countRows(t, pool, "id <= 7") == 0 })
+	testkit.Eventually(t, "expired events are deleted", func() bool { return countRows(t, pool, "id <= 7") == 0 })
 	if n := countRows(t, pool, "id > 7"); n != 2 {
 		t.Errorf("%d recent or unpublished events left, want 2", n)
 	}

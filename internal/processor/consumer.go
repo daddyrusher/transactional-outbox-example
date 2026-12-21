@@ -23,6 +23,13 @@ const (
 	maxBackoff     = 10 * time.Second
 )
 
+// Values of the "result" label.
+const (
+	resultApplied    = "applied"
+	resultDuplicate  = "duplicate"
+	resultDeadLetter = "dead_letter"
+)
+
 // Consumer feeds events from Kafka to a Projection. An offset is committed only
 // after the event's effects are, so a crash leads to redelivery, never to loss.
 type Consumer struct {
@@ -59,7 +66,7 @@ func NewConsumer(brokers []string, group, topic string, projection *Projection, 
 			Help: "Failed attempts to handle a message.",
 		}),
 	}
-	for _, result := range []string{"applied", "duplicate", "dead_letter"} {
+	for _, result := range []string{resultApplied, resultDuplicate, resultDeadLetter} {
 		c.messages.WithLabelValues(result) // export zeros, so that rates have a start
 	}
 	registry.MustRegister(c.messages, c.retries)
@@ -128,16 +135,16 @@ func (c *Consumer) attempt(ctx context.Context, record *kgo.Record) (result stri
 	if err != nil {
 		slog.WarnContext(ctx, "unreadable message goes to the dead letter topic",
 			"partition", record.Partition, "offset", record.Offset, "error", err)
-		return "dead_letter", c.deadLetter(ctx, record, err)
+		return resultDeadLetter, c.deadLetter(ctx, record, err)
 	}
 	applied, err := c.projection.Apply(ctx, event)
 	if err != nil {
 		return "", err
 	}
 	if !applied {
-		return "duplicate", nil
+		return resultDuplicate, nil
 	}
-	return "applied", nil
+	return resultApplied, nil
 }
 
 func (c *Consumer) deadLetter(ctx context.Context, record *kgo.Record, reason error) error {
@@ -151,8 +158,8 @@ func (c *Consumer) deadLetter(ctx context.Context, record *kgo.Record, reason er
 	}).FirstErr()
 }
 
-// commit failures are not fatal: the records will be redelivered and the inbox
-// will recognise them.
+// commit failures are not fatal: a later commit covers these records too, and if
+// none follows, they are redelivered and the inbox recognises them.
 func (c *Consumer) commit(ctx context.Context, records []*kgo.Record) {
 	if len(records) == 0 {
 		return
