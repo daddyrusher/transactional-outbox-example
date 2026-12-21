@@ -27,3 +27,8 @@ go.work.sum
 .idea
 tempo-data
 
+
+# Agent skills (installed locally, not part of the project)
+.claude/skills/
+.agents/
+skills-lock.json
