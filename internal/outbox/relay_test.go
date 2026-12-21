@@ -1,0 +1,257 @@
+package outbox_test
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/daddyrusher/transactional-outbox-example/internal/outbox"
+	"github.com/daddyrusher/transactional-outbox-example/internal/testkit"
+	"github.com/daddyrusher/transactional-outbox-example/migrations"
+)
+
+// broker is an in-memory Publisher whose failures a test controls.
+type broker struct {
+	mu        sync.Mutex
+	fail      func(batch []outbox.Event) (accepted int, err error)
+	delay     time.Duration
+	accepted  []uuid.UUID
+	attempts  int
+	active    int
+	maxActive int
+}
+
+func (b *broker) Publish(ctx context.Context, batch []outbox.Event) error {
+	b.mu.Lock()
+	b.attempts++
+	b.active++
+	b.maxActive = max(b.maxActive, b.active)
+	accepted, err := len(batch), error(nil)
+	if b.fail != nil {
+		accepted, err = b.fail(batch)
+	}
+	for _, e := range batch[:accepted] {
+		b.accepted = append(b.accepted, e.ID)
+	}
+	b.mu.Unlock()
+
+	time.Sleep(b.delay)
+
+	b.mu.Lock()
+	b.active--
+	b.mu.Unlock()
+	return err
+}
+
+func (b *broker) setFail(fail func([]outbox.Event) (int, error)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.fail = fail
+}
+
+func (b *broker) received() []uuid.UUID {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.accepted)
+}
+
+func (b *broker) stats() (attempts, maxActive int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.attempts, b.maxActive
+}
+
+var testConfig = outbox.Config{
+	BatchSize:       3,
+	PollInterval:    5 * time.Millisecond,
+	BatchTimeout:    5 * time.Second,
+	MaxBackoff:      20 * time.Millisecond,
+	Retention:       time.Hour,
+	CleanupInterval: 10 * time.Millisecond,
+}
+
+// startRelay runs a relay until the test ends or stop is called; stop returns
+// once Run has returned.
+func startRelay(t *testing.T, pool *pgxpool.Pool, p outbox.Publisher, cfg outbox.Config) (stop func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	relay := outbox.NewRelay(pool, p, cfg, prometheus.NewRegistry())
+	go func() {
+		defer close(done)
+		relay.Run(ctx)
+	}()
+	stop = func() { cancel(); <-done }
+	t.Cleanup(stop)
+	return stop
+}
+
+func appendEvents(t *testing.T, pool *pgxpool.Pool, n int) []uuid.UUID {
+	t.Helper()
+	ctx := context.Background()
+	aggregate := uuid.New()
+	var ids []uuid.UUID
+	for range n {
+		id := uuid.New()
+		err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			return outbox.Append(ctx, tx, outbox.Event{ID: id, AggregateID: aggregate, Type: "Tested", Payload: []byte(`{}`)})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func countRows(t *testing.T, pool *pgxpool.Pool, where string) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(context.Background(), "SELECT count(*) FROM outbox WHERE "+where).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func eventually(t *testing.T, what string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !condition() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting until %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestRelayPublishesEveryEventOnceInOrder(t *testing.T) {
+	t.Parallel()
+	pool, b := testkit.Postgres(t, migrations.Orders()), &broker{}
+	want := appendEvents(t, pool, 10)
+
+	startRelay(t, pool, b, testConfig)
+
+	eventually(t, "all events are marked published", func() bool { return countRows(t, pool, "published_at IS NULL") == 0 })
+	if got := b.received(); !slices.Equal(got, want) {
+		t.Errorf("published %v, want %v", got, want)
+	}
+}
+
+func TestRelayLosesNothingWhileBrokerIsDown(t *testing.T) {
+	t.Parallel()
+	pool, b := testkit.Postgres(t, migrations.Orders()), &broker{}
+	b.setFail(func([]outbox.Event) (int, error) { return 0, errors.New("broker is down") })
+	want := appendEvents(t, pool, 5)
+	startRelay(t, pool, b, testConfig)
+	eventually(t, "publication was retried", func() bool { n, _ := b.stats(); return n >= 3 })
+	if n := countRows(t, pool, "published_at IS NOT NULL"); n != 0 {
+		t.Fatalf("%d events marked published while the broker was down", n)
+	}
+
+	b.setFail(nil)
+
+	eventually(t, "all events are marked published", func() bool { return countRows(t, pool, "published_at IS NULL") == 0 })
+	if got := b.received(); !slices.Equal(got, want) {
+		t.Errorf("published %v, want %v", got, want)
+	}
+}
+
+func TestPartlyAcceptedBatchIsRepeatedInOrder(t *testing.T) {
+	t.Parallel()
+	pool, b := testkit.Postgres(t, migrations.Orders()), &broker{}
+	failed := false
+	b.setFail(func(batch []outbox.Event) (int, error) {
+		if failed {
+			return len(batch), nil
+		}
+		failed = true
+		return 1, errors.New("connection lost after the first event")
+	})
+	ids := appendEvents(t, pool, 3)
+
+	startRelay(t, pool, b, testConfig)
+
+	eventually(t, "all events are marked published", func() bool { return countRows(t, pool, "published_at IS NULL") == 0 })
+	want := []uuid.UUID{ids[0], ids[0], ids[1], ids[2]}
+	if got := b.received(); !slices.Equal(got, want) {
+		t.Errorf("published %v, want %v", got, want)
+	}
+}
+
+func TestOnlyOneReplicaPublishesAtATime(t *testing.T) {
+	t.Parallel()
+	pool, b := testkit.Postgres(t, migrations.Orders()), &broker{delay: 10 * time.Millisecond}
+	want := appendEvents(t, pool, 30)
+
+	for range 3 {
+		startRelay(t, pool, b, testConfig)
+	}
+
+	eventually(t, "all events are marked published", func() bool { return countRows(t, pool, "published_at IS NULL") == 0 })
+	if _, maxActive := b.stats(); maxActive != 1 {
+		t.Errorf("%d replicas published concurrently", maxActive)
+	}
+	if got := b.received(); !slices.Equal(got, want) {
+		t.Errorf("published %v, want %v", got, want)
+	}
+}
+
+func TestStandbyTakesOverWhenActiveReplicaStops(t *testing.T) {
+	t.Parallel()
+	pool, b := testkit.Postgres(t, migrations.Orders()), &broker{}
+	stopFirst := startRelay(t, pool, b, testConfig)
+	startRelay(t, pool, b, testConfig)
+	first := appendEvents(t, pool, 1)
+	eventually(t, "the first event is published", func() bool { return len(b.received()) == 1 })
+
+	stopFirst()
+	second := appendEvents(t, pool, 1)
+
+	eventually(t, "the second event is published", func() bool { return len(b.received()) == 2 })
+	if got := b.received(); !slices.Equal(got, append(first, second...)) {
+		t.Errorf("published %v", got)
+	}
+}
+
+func TestStoppingRelayFinishesTheBatchInFlight(t *testing.T) {
+	t.Parallel()
+	pool, b := testkit.Postgres(t, migrations.Orders()), &broker{delay: 200 * time.Millisecond}
+	appendEvents(t, pool, 1)
+	stop := startRelay(t, pool, b, testConfig)
+	eventually(t, "publication has started", func() bool { return len(b.received()) == 1 })
+
+	stop()
+
+	if n := countRows(t, pool, "published_at IS NOT NULL"); n != 1 {
+		t.Error("the event was published but not marked, so it will be published again")
+	}
+}
+
+func TestOnlyExpiredPublishedEventsAreDeleted(t *testing.T) {
+	t.Parallel()
+	pool, b := testkit.Postgres(t, migrations.Orders()), &broker{}
+	b.setFail(func([]outbox.Event) (int, error) { return 0, errors.New("broker is down") })
+	appendEvents(t, pool, 9)
+	_, err := pool.Exec(context.Background(), `
+		UPDATE outbox SET
+			created_at = now() - interval '3 hours',
+			published_at = CASE WHEN id <= 7 THEN now() - interval '2 hours' WHEN id = 8 THEN now() END`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	startRelay(t, pool, b, testConfig)
+
+	eventually(t, "expired events are deleted", func() bool { return countRows(t, pool, "id <= 7") == 0 })
+	if n := countRows(t, pool, "id > 7"); n != 2 {
+		t.Errorf("%d recent or unpublished events left, want 2", n)
+	}
+}
