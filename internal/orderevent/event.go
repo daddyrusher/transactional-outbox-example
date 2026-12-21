@@ -39,16 +39,16 @@ type Event struct {
 	Version    int32     `json:"version"`
 }
 
-// Decode parses an event and rejects one that lacks
-// identity, type or state. Unknown
-// fields and types are accepted, so the producer can evolve first.
+// Decode parses an event and rejects one without the full order state. Unknown
+// fields, types and statuses are accepted, so the producer can evolve first.
 func Decode(data []byte) (Event, error) {
 	var e Event
 	if err := json.Unmarshal(data, &e); err != nil {
 		return Event{}, fmt.Errorf("decode order event: %w", err)
 	}
-	if e.ID == uuid.Nil || e.OrderID == uuid.Nil || e.Type == "" || e.Status == "" || e.Version < 1 {
-		return Event{}, errors.New("decode order event: required field is missing")
+	if e.ID == uuid.Nil || e.OrderID == uuid.Nil || e.Type == "" ||
+		e.CustomerID == "" || e.TotalCents <= 0 || e.Status == "" || e.Version < 1 {
+		return Event{}, errors.New("decode order event: required field is missing or invalid")
 	}
 	// Postgres text cannot hold null characters, so such an event would fail forever.
 	if strings.ContainsRune(string(e.Type)+e.Status+e.CustomerID, 0) {

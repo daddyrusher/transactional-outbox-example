@@ -102,6 +102,29 @@ func TestLateEventDoesNotRevertOrder(t *testing.T) {
 	}
 }
 
+func TestFrozenConsumerDoesNotBlockTheNextOne(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	pool := testkit.Postgres(t, migrations.Processor())
+	created, _ := lifecycle()
+	frozen, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = frozen.Rollback(ctx) }()
+	if _, err := frozen.Exec(ctx, "INSERT INTO inbox (event_id) VALUES ($1)", created.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	applied, err := processor.NewProjection(pool).Apply(ctx, created)
+
+	if err != nil || !applied {
+		t.Errorf("applied = %v, err = %v; want the event applied", applied, err)
+	}
+}
+
 func TestFailedEventCanBeAppliedLater(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

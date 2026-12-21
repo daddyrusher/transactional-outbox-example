@@ -1,6 +1,7 @@
 package orderevent_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/daddyrusher/transactional-outbox-example/internal/orderevent"
@@ -20,14 +21,21 @@ func TestDecodeAcceptsAdditionsFromNewerProducers(t *testing.T) {
 }
 
 func TestDecodeRejectsUnusableEvents(t *testing.T) {
-	const ids = `"event_id":"0193e6f0-0000-7000-8000-000000000001","order_id":"0193e6f0-0000-7000-8000-000000000002"`
+	const valid = `{"event_id":"0193e6f0-0000-7000-8000-000000000001","event_type":"OrderCreated",` +
+		`"order_id":"0193e6f0-0000-7000-8000-000000000002","customer_id":"alice","total_cents":1500,"status":"created","version":1}`
+	if _, err := orderevent.Decode([]byte(valid)); err != nil {
+		t.Fatal(err)
+	}
 	for name, data := range map[string]string{
 		"empty":            ``,
 		"not json":         `garbage`,
 		"old format":       `{"id":0,"status":"created"}`,
-		"no version":       `{` + ids + `,"event_type":"OrderCreated","status":"created"}`,
-		"version overflow": `{` + ids + `,"event_type":"OrderCreated","status":"created","version":2147483648}`,
-		"null character":   `{` + ids + `,"event_type":"OrderCreated","status":"created","version":1,"customer_id":"a\u0000"}`,
+		"no event id":      strings.Replace(valid, `"event_id"`, `"x"`, 1),
+		"no customer":      strings.Replace(valid, `"alice"`, `""`, 1),
+		"no total":         strings.Replace(valid, `1500`, `0`, 1),
+		"no version":       strings.Replace(valid, `"version":1`, `"version":0`, 1),
+		"version overflow": strings.Replace(valid, `"version":1`, `"version":2147483648`, 1),
+		"null character":   strings.Replace(valid, `alice`, `a\u0000`, 1),
 	} {
 		if _, err := orderevent.Decode([]byte(data)); err == nil {
 			t.Errorf("%s: accepted", name)

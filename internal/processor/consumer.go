@@ -2,11 +2,16 @@ package processor
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -47,7 +52,8 @@ func NewConsumer(brokers []string, group, topic string, projection *Projection, 
 		kgo.ConsumeTopics(topic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.DisableAutoCommit(),
-		// Keep partitions until the polled records are processed and committed.
+		// Keep partitions while processing. If that takes longer than the
+		// group allows, they move on anyway and the inbox absorbs the repeats.
 		kgo.BlockRebalanceOnPoll(),
 	)
 	if err != nil {
@@ -120,10 +126,7 @@ func (c *Consumer) handle(ctx context.Context, record *kgo.Record) bool {
 		span.RecordError(err)
 		slog.ErrorContext(ctx, "message failed, will retry",
 			"partition", record.Partition, "offset", record.Offset, "error", err)
-		select {
-		case <-ctx.Done():
-		case <-time.After(backoff/2 + rand.N(backoff/2)):
-		}
+		platform.Sleep(ctx, backoff/2+rand.N(backoff/2))
 		backoff = min(backoff*2, maxBackoff)
 	}
 	span.SetStatus(codes.Error, "interrupted by shutdown")
@@ -147,14 +150,27 @@ func (c *Consumer) attempt(ctx context.Context, record *kgo.Record) (result stri
 	return resultApplied, nil
 }
 
+// deadLetter sets the message aside together with where it came from and why.
 func (c *Consumer) deadLetter(ctx context.Context, record *kgo.Record, reason error) error {
+	origin := []kgo.RecordHeader{
+		{Key: "dead_letter_partition", Value: []byte(strconv.Itoa(int(record.Partition)))},
+		{Key: "dead_letter_offset", Value: []byte(strconv.FormatInt(record.Offset, 10))},
+		{Key: "dead_letter_error", Value: []byte(fmt.Sprintf("%.500s", reason))},
+	}
+	err := c.kafka.ProduceSync(ctx, &kgo.Record{
+		Topic:   orderevent.DeadLetterTopic(c.topic),
+		Key:     record.Key,
+		Value:   record.Value,
+		Headers: slices.Concat(record.Headers, origin),
+	}).FirstErr()
+	if !errors.Is(err, kerr.MessageTooLarge) {
+		return err
+	}
+	// Retrying would block the partition forever. The original can still be
+	// read at the recorded offset until the topic's retention expires.
 	return c.kafka.ProduceSync(ctx, &kgo.Record{
-		Topic: orderevent.DeadLetterTopic(c.topic),
-		Key:   record.Key,
-		Value: record.Value,
-		Headers: []kgo.RecordHeader{
-			{Key: "error", Value: []byte(reason.Error())},
-		},
+		Topic:   orderevent.DeadLetterTopic(c.topic),
+		Headers: append(origin, kgo.RecordHeader{Key: "dead_letter_content", Value: []byte("omitted: too large")}),
 	}).FirstErr()
 }
 

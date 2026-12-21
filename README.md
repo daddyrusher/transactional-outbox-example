@@ -42,21 +42,22 @@ docker compose exec postgres psql -U demo -d processor -c 'SELECT * FROM order_v
 |---|---|---|
 | Заказ и событие появляются вместе или не появляются | одна транзакция | `TestOrderIsNotCreatedWhenItsEventCannotBeRecorded` |
 | Событие не теряется | отметка о публикации только после подтверждения Kafka | `TestRelayLosesNothingWhileBrokerIsDown`, `TestLosingDatabaseMidPublicationRepeatsTheBatch`, `TestOrdersAcceptedDuringKafkaOutageAreDelivered` |
-| События заказа идут по порядку | блокировка строки заказа, один активный relay, ключ `order_id` | `TestOnlyOneReplicaPublishesAtATime`, `TestTopicKeepsTheOrderOfEachOrdersEvents` |
+| События заказа идут по порядку | блокировка строки заказа, один активный relay, ключ `order_id` | `TestOnlyOneOfConcurrentCancellationsSucceeds`, `TestOnlyOneReplicaPublishesAtATime`, `TestTopicKeepsTheOrderOfEachOrdersEvents` |
+| Необработанное событие не пропускается | offset фиксируется только после записи в БД | `TestOffsetIsCommittedOnlyAfterTheEventIsApplied` |
 | Повторная доставка ничего не меняет | inbox в одной транзакции с эффектом; записи хранятся дольше, чем сообщения в топике | `TestRepeatedEventHasNoFurtherEffect`, `TestRedeliveredTopicChangesNothing`, `TestInboxForgetsOnlyExpiredEvents` |
 | Запоздалое событие не откатывает заказ | сравнение `version` | `TestLateEventDoesNotRevertOrder` |
 
-**Чего пример не обещает:** однократной доставки. Событие может прийти повторно, поэтому inbox обязателен для каждого получателя. Порядок между разными заказами тоже не определён.
+**Чего пример не обещает:** однократной доставки. Событие может прийти повторно, поэтому inbox обязателен для каждого получателя. Порядок между разными заказами не определён. А если relay прервался посреди публикации, старое событие заказа может прийти после нового, поэтому получатель сравнивает `version` ([ADR 0002](docs/adr/0002-single-active-relay.md)).
 
 ## Что происходит при сбоях
 
 | Сбой | Поведение |
 |---|---|
 | Kafka недоступна или зависла | заказы принимаются, события копятся в outbox и уходят после восстановления; `/ready` остаётся 200 |
-| Реплика order-service упала или потеряла БД | публикацию продолжает другая; часть последнего батча может уйти повторно |
+| Реплика order-service упала, зависла или потеряла БД | публикацию продолжает другая, если зависла, примерно через 15 с; часть последнего батча может уйти повторно |
 | order-processor упал | после перезапуска продолжает с последнего зафиксированного offset; если он не успел выйти из группы, Kafka ждёт до 45 с |
-| БД order-processor недоступна | событие обрабатывается заново с растущей паузой, offset не двигается |
-| Сообщение невозможно прочитать | уходит в `orders.dlq`, обработка продолжается |
+| БД order-processor недоступна | событие обрабатывается заново с растущей паузой, offset не двигается; срабатывает алерт `ProcessorStalled` |
+| Сообщение невозможно прочитать | уходит в `orders.dlq`, обработка продолжается; слишком большое заменяется ссылкой на исходный offset |
 | Событие невозможно опубликовать | публикация останавливается, через 2 минуты срабатывает алерт `OutboxStalled` |
 
 Попробуйте сами: `docker compose stop kafka`, создайте несколько заказов, посмотрите на дашборд и выполните `docker compose start kafka`.
@@ -82,4 +83,10 @@ deploy/               Postgres, Prometheus, Tempo, Grafana
 
 ## Прежде чем нести в production
 
-В пример намеренно не вошли аутентификация и TLS, `Idempotency-Key` для `POST /orders` (повтор запроса клиентом создаст второй заказ), разбор `orders.dlq`, schema registry и репликация Kafka. Миграции применяются при старте программы, а в production их обычно запускают отдельным шагом.
+В пример намеренно не вошли аутентификация и TLS, `Idempotency-Key` для `POST /orders` (повтор запроса клиентом создаст второй заказ), разбор `orders.dlq`, schema registry и метрика отставания консьюмера. Миграции применяются при старте программы, а в production их обычно запускают отдельным шагом.
+
+Что настроить под свою нагрузку:
+
+- **Kafka:** `replication-factor=3` и `min.insync.replicas=2`. С одной репликой, как здесь, `acks=all` не защищает от потери брокера.
+- **Пул соединений Postgres:** его делят API, relay и метрики. При размере по умолчанию всплеск запросов может задержать публикацию.
+- **Autovacuum для `outbox`:** каждая строка вставляется, обновляется и удаляется, поэтому таблица быстро накапливает мёртвые версии.
