@@ -133,6 +133,35 @@
           "legendFormat": "retries"
         }
       ]
+    },
+    {
+      "id": 5,
+      "title": "Consumer lag",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(processor_lag_messages)",
+          "legendFormat": "messages"
+        }
+      ]
     }
   ]
 }

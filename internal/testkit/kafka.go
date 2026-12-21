@@ -23,29 +23,42 @@ const (
 	// The broker must advertise its mapped port, which is known only once the
 	// container runs, so the container waits for this script.
 	kafkaStartScript = "/tmp/start.sh"
+	kafkaSecurePort  = "9094/tcp"
+	kafkaKeystore    = "/tmp/server.pem"
 )
 
 // Broker is a single-node Kafka cluster.
 type Broker struct {
-	Addr      string
+	Addr      string // plaintext
+	secure    string // TLS and SCRAM
+	caFile    string
 	container testcontainers.Container
 }
 
 var startBroker = sync.OnceValues(func() (*Broker, error) {
 	ctx := context.Background()
-	b := &Broker{}
-	_, err := testcontainers.Run(ctx, kafkaImage,
-		testcontainers.WithExposedPorts(kafkaPort),
+	keystore, caFile, err := selfSigned()
+	if err != nil {
+		return nil, err
+	}
+	b := &Broker{caFile: caFile}
+	_, err = testcontainers.Run(ctx, kafkaImage,
+		testcontainers.WithExposedPorts(kafkaPort, kafkaSecurePort),
 		testcontainers.WithEnv(map[string]string{
 			"KAFKA_NODE_ID":                          "1",
 			"KAFKA_PROCESS_ROLES":                    "broker,controller",
-			"KAFKA_LISTENERS":                        "PLAINTEXT://:9092,CONTROLLER://:9093",
-			"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP":   "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT",
+			"KAFKA_LISTENERS":                        "PLAINTEXT://:9092,CONTROLLER://:9093,SECURE://:9094",
+			"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP":   "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,SECURE:SASL_SSL",
 			"KAFKA_CONTROLLER_LISTENER_NAMES":        "CONTROLLER",
 			"KAFKA_CONTROLLER_QUORUM_VOTERS":         "1@localhost:9093",
 			"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR": "1",
 			"KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS": "0",
 			"KAFKA_AUTO_CREATE_TOPICS_ENABLE":        "false",
+
+			"KAFKA_LISTENER_NAME_SECURE_SSL_KEYSTORE_TYPE":                  "PEM",
+			"KAFKA_LISTENER_NAME_SECURE_SSL_KEYSTORE_LOCATION":              kafkaKeystore,
+			"KAFKA_LISTENER_NAME_SECURE_SASL_ENABLED_MECHANISMS":            "SCRAM-SHA-512",
+			"KAFKA_LISTENER_NAME_SECURE_SCRAM___SHA___512_SASL_JAAS_CONFIG": "org.apache.kafka.common.security.scram.ScramLoginModule required;",
 		}),
 		testcontainers.WithEntrypoint("sh", "-c", "while [ ! -f "+kafkaStartScript+" ]; do sleep 0.1; done; exec sh "+kafkaStartScript),
 		testcontainers.WithLifecycleHooks(testcontainers.ContainerLifecycleHooks{
@@ -54,8 +67,15 @@ var startBroker = sync.OnceValues(func() (*Broker, error) {
 				if err != nil {
 					return err
 				}
-				b.Addr, b.container = addr, c
-				script := fmt.Sprintf("export KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://%s\nexec /etc/kafka/docker/run\n", addr)
+				secure, err := c.PortEndpoint(ctx, kafkaSecurePort, "")
+				if err != nil {
+					return err
+				}
+				b.Addr, b.secure, b.container = addr, secure, c
+				if err := c.CopyToContainer(ctx, keystore, kafkaKeystore, 0o644); err != nil {
+					return err
+				}
+				script := fmt.Sprintf("export KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://%s,SECURE://%s\nexec /etc/kafka/docker/run\n", addr, secure)
 				if err := c.CopyToContainer(ctx, []byte(script), kafkaStartScript, 0o644); err != nil {
 					return err
 				}

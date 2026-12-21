@@ -94,12 +94,24 @@ deploy/               Postgres, Prometheus, Tempo, Grafana
 
 Один relay публикует около 30 000 событий в секунду (Apple Silicon, один брокер в Docker, батч 100), поэтому шардирования здесь нет. С репликацией Kafka и сетью между машинами будет меньше. Замерить у себя: `go test -run '^$' -bench Relay -benchtime 50000x ./internal/e2e`.
 
+## Настройка
+
+| Переменная | Значение |
+|---|---|
+| `DATABASE_URL` | подключение к Postgres. TLS: `sslmode=verify-full&sslrootcert=…`, размер пула: `pool_max_conns=…` |
+| `KAFKA_BROKERS` | адреса брокеров через запятую |
+| `KAFKA_TLS`, `KAFKA_CA_FILE` | `true` включает TLS; файл CA нужен, если сертификат выдан не публичным центром |
+| `KAFKA_USERNAME`, `KAFKA_PASSWORD` | вход по SCRAM-SHA-512, только вместе с TLS |
+| `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URL` | чьи токены принимает order-service |
+| `HTTP_ADDR` | адрес HTTP, по умолчанию `:8080` и `:8081` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | куда отправлять трейсы; без неё они не отправляются |
+
+Схему БД обновляет отдельная команда: `order-service migrate`, `order-processor migrate`. Программа не запустится, пока схема старше, чем ей нужно.
+
 ## Прежде чем нести в production
 
-В пример намеренно не вошли TLS, ограничение частоты запросов по клиентам (его обычно делает gateway), разбор `orders.dlq`, schema registry и метрика отставания консьюмера. Миграции применяются при старте программы, а в production их обычно запускают отдельным шагом.
-
-Что настроить под свою нагрузку:
-
-- **Kafka:** `replication-factor=3` и `min.insync.replicas=2`. С одной репликой, как здесь, `acks=all` не защищает от потери брокера.
-- **Пул соединений Postgres:** его делят API, relay и метрики. При размере по умолчанию всплеск запросов может задержать публикацию.
-- **Autovacuum для `outbox`:** каждая строка вставляется, обновляется и удаляется, поэтому таблица быстро накапливает мёртвые версии.
+- **Kafka:** `replication-factor=3` и `min.insync.replicas=2`. С одной репликой, как в этом стенде, `acks=all` не защищает от потери брокера.
+- **Топик `orders`:** сообщения должны жить меньше 14 дней (`InboxRetention`), см. [ADR 0003](docs/adr/0003-inbox-instead-of-kafka-transactions.md).
+- **Частоту запросов** по клиентам должен ограничивать gateway. Сервис ограничивает только число одновременных запросов.
+- **`orders.dlq`** нужно разбирать вручную, алерт `DeadLetters` сообщает о новых записях.
+- **Соединения Postgres:** каждая реплика order-service открывает до `pool_max_conns` + 3 соединений.

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/codes"
@@ -46,8 +47,8 @@ type Consumer struct {
 }
 
 // NewConsumer joins the consumer group. A new group starts from the oldest event.
-func NewConsumer(brokers []string, group, topic string, projection *Projection, registry prometheus.Registerer) (*Consumer, error) {
-	kafka, err := platform.NewKafka(brokers,
+func NewConsumer(cfg platform.KafkaConfig, group, topic string, projection *Projection, registry prometheus.Registerer) (*Consumer, error) {
+	kafka, err := platform.NewKafka(cfg,
 		kgo.ConsumerGroup(group),
 		kgo.ConsumeTopics(topic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
@@ -75,7 +76,7 @@ func NewConsumer(brokers []string, group, topic string, projection *Projection, 
 	for _, result := range []string{resultApplied, resultDuplicate, resultDeadLetter} {
 		c.messages.WithLabelValues(result) // export zeros, so that rates have a start
 	}
-	registry.MustRegister(c.messages, c.retries)
+	registry.MustRegister(c.messages, c.retries, lagCollector{kadm.NewClient(kafka.Client), group})
 	return c, nil
 }
 

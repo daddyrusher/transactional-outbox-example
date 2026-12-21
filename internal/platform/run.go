@@ -2,10 +2,12 @@ package platform
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,18 +22,19 @@ type Program struct {
 	HTTPAddr   string // default, see [Config]
 	Migrations fs.FS
 	// Run does the work until ctx is cancelled by SIGINT or SIGTERM.
-	Run func(ctx context.Context, env Env) error
+	Run func(ctx context.Context, rt Runtime) error
 }
 
-// Env is what a running program is given. Main cleans it up after Run returns.
-type Env struct {
+// Runtime is what a running program is given. Main cleans it up afterwards.
+type Runtime struct {
 	Config
 	Pool    *pgxpool.Pool
 	Metrics *prometheus.Registry
 }
 
-// Main runs the program and exits the process if it fails. Called with the
-// argument "healthcheck", it checks an instance that is already running.
+// Main runs the program and exits the process if it fails. An argument selects
+// something else to do: "migrate" updates the database schema, "healthcheck"
+// checks an instance that is already running.
 func Main(p Program) {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 	if err := p.main(); err != nil {
@@ -47,8 +50,13 @@ func (p Program) main() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+	command := strings.Join(os.Args[1:], " ")
+	switch command {
+	case "", "migrate":
+	case "healthcheck":
 		return CheckHealth(ctx, cfg.HTTPAddr)
+	default:
+		return fmt.Errorf("unknown command %q", command)
 	}
 
 	stopTracing, err := SetupTracing(ctx, p.Name)
@@ -63,13 +71,19 @@ func (p Program) main() error {
 		}
 	}()
 
-	pool, err := OpenPostgres(ctx, cfg.DatabaseURL, p.Migrations)
+	pool, err := OpenPostgres(ctx, cfg.DatabaseURL, 0)
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
+	if command == "migrate" {
+		return Migrate(ctx, pool, p.Migrations)
+	}
+	if err := CheckSchema(ctx, pool, p.Migrations); err != nil {
+		return fmt.Errorf("check schema: %w", err)
+	}
 
 	metrics := prometheus.NewRegistry()
 	metrics.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
-	return p.Run(ctx, Env{Config: cfg, Pool: pool, Metrics: metrics})
+	return p.Run(ctx, Runtime{Config: cfg, Pool: pool, Metrics: metrics})
 }
