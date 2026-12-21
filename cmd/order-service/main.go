@@ -3,16 +3,25 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"os"
+	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/daddyrusher/transactional-outbox-example/internal/auth"
 	"github.com/daddyrusher/transactional-outbox-example/internal/order"
 	"github.com/daddyrusher/transactional-outbox-example/internal/orderevent"
 	"github.com/daddyrusher/transactional-outbox-example/internal/outbox"
 	"github.com/daddyrusher/transactional-outbox-example/internal/platform"
 	"github.com/daddyrusher/transactional-outbox-example/migrations"
+)
+
+const (
+	maxInFlight    = 200
+	requestTimeout = 10 * time.Second
 )
 
 func main() {
@@ -24,7 +33,23 @@ func main() {
 	})
 }
 
+func oidcConfig() (auth.Config, error) {
+	cfg := auth.Config{
+		Issuer:   os.Getenv("OIDC_ISSUER"),
+		Audience: os.Getenv("OIDC_AUDIENCE"),
+		JWKSURL:  os.Getenv("OIDC_JWKS_URL"),
+	}
+	if cfg.Issuer == "" || cfg.Audience == "" || cfg.JWKSURL == "" {
+		return auth.Config{}, errors.New("OIDC_ISSUER, OIDC_AUDIENCE and OIDC_JWKS_URL must be set")
+	}
+	return cfg, nil
+}
+
 func run(ctx context.Context, env platform.Env) error {
+	oidc, err := oidcConfig()
+	if err != nil {
+		return err
+	}
 	kafka, err := platform.NewKafka(env.KafkaBrokers)
 	if err != nil {
 		return err
@@ -35,7 +60,8 @@ func run(ctx context.Context, env platform.Env) error {
 	api := http.NewServeMux()
 	order.NewService(env.Pool).RegisterRoutes(api)
 	mux := http.NewServeMux()
-	mux.Handle("/", otelhttp.NewHandler(api, "http"))
+	// Unauthenticated requests are limited too: they cost a signature check.
+	mux.Handle("/", otelhttp.NewHandler(platform.Limit(maxInFlight, requestTimeout, auth.Require(ctx, oidc, api)), "http"))
 	// Kafka is left out of readiness on purpose: orders are accepted without it.
 	platform.HandleOps(mux, env.Metrics, env.Pool.Ping)
 

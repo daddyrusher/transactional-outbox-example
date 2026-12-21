@@ -5,6 +5,7 @@ package e2e
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
+	"github.com/daddyrusher/transactional-outbox-example/internal/auth"
 	"github.com/daddyrusher/transactional-outbox-example/internal/order"
 	"github.com/daddyrusher/transactional-outbox-example/internal/orderevent"
 	"github.com/daddyrusher/transactional-outbox-example/internal/outbox"
@@ -77,7 +79,9 @@ func (s *system) startConsumer(t *testing.T, group string) {
 func (s *system) post(ctx context.Context, t *testing.T, path, body string) (id string) {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	s.api.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(body)))
+	req := httptest.NewRequestWithContext(auth.WithCustomerID(ctx, "alice"), http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Idempotency-Key", rand.Text())
+	s.api.ServeHTTP(rec, req)
 	if rec.Code >= 300 {
 		t.Fatalf("POST %s: %d %s", path, rec.Code, rec.Body)
 	}
@@ -90,7 +94,7 @@ func (s *system) post(ctx context.Context, t *testing.T, path, body string) (id 
 
 func (s *system) createOrder(t *testing.T) string {
 	t.Helper()
-	return s.post(t.Context(), t, "/orders", `{"customer_id":"alice","total_cents":1500}`)
+	return s.post(t.Context(), t, "/orders", `{"total_cents":1500}`)
 }
 
 func (s *system) count(t *testing.T, query string, args ...any) int {
@@ -368,7 +372,7 @@ func TestTraceSpansTheOutbox(t *testing.T) {
 	s := startSystem(t)
 
 	ctx, request := provider.Tracer("test").Start(context.Background(), "request")
-	s.post(ctx, t, "/orders", `{"customer_id":"alice","total_cents":1500}`)
+	s.post(ctx, t, "/orders", `{"total_cents":1500}`)
 	request.End()
 
 	inTrace := func(suffix string) bool {

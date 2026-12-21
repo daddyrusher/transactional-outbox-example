@@ -14,6 +14,10 @@ services:
       DATABASE_URL: postgres://demo:demo@postgres:5432/orders?sslmode=disable
       KAFKA_BROKERS: kafka:9092
       OTEL_EXPORTER_OTLP_ENDPOINT: http://tempo:4318
+      # Tokens name the address the client used, keys are fetched inside the network.
+      OIDC_ISSUER: http://localhost:8082/default
+      OIDC_AUDIENCE: orders
+      OIDC_JWKS_URL: http://oidc:8080/default/jwks
     ports: ["127.0.0.1:8080:8080"]
 
   order-processor:
@@ -47,6 +51,11 @@ services:
       timeout: 3s
       retries: 30
     ports: ["127.0.0.1:5432:5432"]
+
+  # Issues a token to anyone who asks. For local use only.
+  oidc:
+    image: ghcr.io/navikt/mock-oauth2-server:8.1.0
+    ports: ["127.0.0.1:8082:8080"]
 
   kafka:
     image: apache/kafka:4.4.0

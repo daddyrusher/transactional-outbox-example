@@ -2,6 +2,7 @@ package order_test
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/daddyrusher/transactional-outbox-example/internal/auth"
 	"github.com/daddyrusher/transactional-outbox-example/internal/order"
 	"github.com/daddyrusher/transactional-outbox-example/internal/orderevent"
 	"github.com/daddyrusher/transactional-outbox-example/internal/testkit"
@@ -33,8 +35,15 @@ func newAPI(t *testing.T) (http.Handler, *pgxpool.Pool) {
 
 func post(t *testing.T, api http.Handler, path, body string) (int, orderResponse) {
 	t.Helper()
+	return send(t, api, "alice", rand.Text(), http.MethodPost, path, body)
+}
+
+func send(t *testing.T, api http.Handler, customer, key, method, path, body string) (int, orderResponse) {
+	t.Helper()
+	req := httptest.NewRequestWithContext(auth.WithCustomerID(t.Context(), customer), method, path, strings.NewReader(body))
+	req.Header.Set("Idempotency-Key", key)
 	rec := httptest.NewRecorder()
-	api.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body)))
+	api.ServeHTTP(rec, req)
 	var got orderResponse
 	if rec.Code < 300 {
 		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
@@ -83,7 +92,7 @@ func TestCreatingOrderRecordsItsEvent(t *testing.T) {
 	t.Parallel()
 	api, pool := newAPI(t)
 
-	code, created := post(t, api, "/orders", `{"customer_id":"alice","total_cents":1500}`)
+	code, created := post(t, api, "/orders", `{"total_cents":1500}`)
 
 	if code != http.StatusCreated {
 		t.Fatalf("status = %d, want 201", code)
@@ -111,7 +120,7 @@ func TestOrderIsNotCreatedWhenItsEventCannotBeRecorded(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	code, _ := post(t, api, "/orders", `{"customer_id":"alice","total_cents":1500}`)
+	code, _ := post(t, api, "/orders", `{"total_cents":1500}`)
 
 	if code != http.StatusInternalServerError {
 		t.Errorf("status = %d, want 500", code)
@@ -126,13 +135,11 @@ func TestInvalidOrderIsRejected(t *testing.T) {
 	api, pool := newAPI(t)
 
 	for name, body := range map[string]string{
-		"malformed json":      `{`,
-		"trailing data":       `{"customer_id":"alice","total_cents":1} {}`,
-		"unknown field":       `{"customer_id":"alice","total_cents":1,"status":"paid"}`,
-		"missing customer":    `{"total_cents":1500}`,
-		"customer too long":   `{"customer_id":"` + strings.Repeat("a", 101) + `","total_cents":1500}`,
-		"zero total":          `{"customer_id":"alice","total_cents":0}`,
-		"null byte in string": `{"customer_id":"a\u0000b","total_cents":1500}`,
+		"malformed json": `{`,
+		"trailing data":  `{"total_cents":1} {}`,
+		"unknown field":  `{"total_cents":1,"customer_id":"bob"}`,
+		"zero total":     `{"total_cents":0}`,
+		"no total":       `{}`,
 	} {
 		if code, _ := post(t, api, "/orders", body); code != http.StatusBadRequest {
 			t.Errorf("%s: status = %d, want 400", name, code)
@@ -146,7 +153,7 @@ func TestInvalidOrderIsRejected(t *testing.T) {
 func TestCancellingOrderRecordsNextVersion(t *testing.T) {
 	t.Parallel()
 	api, pool := newAPI(t)
-	_, created := post(t, api, "/orders", `{"customer_id":"alice","total_cents":1500}`)
+	_, created := post(t, api, "/orders", `{"total_cents":1500}`)
 
 	code, cancelled := post(t, api, "/orders/"+created.ID+"/cancel", "")
 
@@ -169,14 +176,13 @@ func TestCancellingOrderRecordsNextVersion(t *testing.T) {
 func TestOnlyOneOfConcurrentCancellationsSucceeds(t *testing.T) {
 	t.Parallel()
 	api, pool := newAPI(t)
-	_, created := post(t, api, "/orders", `{"customer_id":"alice","total_cents":1500}`)
+	_, created := post(t, api, "/orders", `{"total_cents":1500}`)
 
 	codes := make(chan int, 8)
 	for range cap(codes) {
 		go func() {
-			rec := httptest.NewRecorder()
-			api.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/orders/"+created.ID+"/cancel", nil))
-			codes <- rec.Code
+			code, _ := send(t, api, "alice", "", http.MethodPost, "/orders/"+created.ID+"/cancel", "")
+			codes <- code
 		}()
 	}
 
@@ -200,5 +206,77 @@ func TestCancellingUnknownOrder(t *testing.T) {
 	}
 	if code, _ := post(t, api, "/orders/42/cancel", ""); code != http.StatusNotFound {
 		t.Errorf("malformed id: status = %d, want 404", code)
+	}
+}
+
+func TestRepeatedRequestReturnsTheFirstOrder(t *testing.T) {
+	t.Parallel()
+	api, pool := newAPI(t)
+	create := func(customer, key, body string) (int, orderResponse) {
+		return send(t, api, customer, key, http.MethodPost, "/orders", body)
+	}
+	_, first := create("alice", "k1", `{"total_cents":1500}`)
+	post(t, api, "/orders/"+first.ID+"/cancel", "")
+
+	if code, repeated := create("alice", "k1", `{"total_cents":1500}`); code != http.StatusCreated || repeated != first {
+		t.Errorf("repeated request: %d %+v, want 201 %+v", code, repeated, first)
+	}
+	if code, _ := create("alice", "k1", `{"total_cents":999}`); code != http.StatusUnprocessableEntity {
+		t.Errorf("key reused for another total: status = %d, want 422", code)
+	}
+	if _, other := create("bob", "k1", `{"total_cents":1500}`); other.ID == first.ID {
+		t.Error("another customer's key returned alice's order")
+	}
+	if n := len(recordedEvents(t, pool)); n != 3 {
+		t.Errorf("got %d events, want 3: two creations and a cancellation", n)
+	}
+}
+
+func TestConcurrentRepeatsCreateOneOrder(t *testing.T) {
+	t.Parallel()
+	api, pool := newAPI(t)
+	ids := make(chan string, 8)
+	for range cap(ids) {
+		go func() {
+			_, o := send(t, api, "alice", "k1", http.MethodPost, "/orders", `{"total_cents":1500}`)
+			ids <- o.ID
+		}()
+	}
+	distinct := map[string]bool{}
+	for range cap(ids) {
+		distinct[<-ids] = true
+	}
+	if len(distinct) != 1 || distinct[""] {
+		t.Errorf("responses name orders %v, want one", distinct)
+	}
+	if orders, events := countOrders(t, pool), len(recordedEvents(t, pool)); orders != 1 || events != 1 {
+		t.Errorf("%d orders and %d events, want 1 and 1", orders, events)
+	}
+}
+
+func TestIdempotencyKeyIsRequired(t *testing.T) {
+	t.Parallel()
+	api, _ := newAPI(t)
+	for _, key := range []string{"", strings.Repeat("k", 256)} {
+		if code, _ := send(t, api, "alice", key, http.MethodPost, "/orders", `{"total_cents":1500}`); code != http.StatusBadRequest {
+			t.Errorf("key of %d characters: status = %d, want 400", len(key), code)
+		}
+	}
+}
+
+func TestCustomersReachOnlyTheirOwnOrders(t *testing.T) {
+	t.Parallel()
+	api, _ := newAPI(t)
+	_, created := post(t, api, "/orders", `{"total_cents":1500}`)
+	path := "/orders/" + created.ID
+
+	if code, _ := send(t, api, "bob", "", http.MethodGet, path, ""); code != http.StatusNotFound {
+		t.Errorf("bob reads alice's order: status = %d, want 404", code)
+	}
+	if code, _ := send(t, api, "bob", "", http.MethodPost, path+"/cancel", ""); code != http.StatusNotFound {
+		t.Errorf("bob cancels alice's order: status = %d, want 404", code)
+	}
+	if code, got := send(t, api, "alice", "", http.MethodGet, path, ""); code != http.StatusOK || got != created {
+		t.Errorf("alice reads her order: %d %+v, want 200 %+v", code, got, created)
 	}
 }
