@@ -24,7 +24,7 @@ type Config struct {
 func LoadConfig(defaultHTTPAddr string) (Config, error) {
 	var env Env
 	cfg := Config{
-		HTTPAddr:    defaultHTTPAddr,
+		HTTPAddr:    httpAddr(defaultHTTPAddr),
 		DatabaseURL: env.Require("DATABASE_URL"),
 		Kafka: KafkaConfig{
 			Brokers:  strings.Split(env.Require("KAFKA_BROKERS"), ","),
@@ -32,9 +32,6 @@ func LoadConfig(defaultHTTPAddr string) (Config, error) {
 			Username: os.Getenv("KAFKA_USERNAME"),
 			Password: os.Getenv("KAFKA_PASSWORD"),
 		},
-	}
-	if addr := os.Getenv("HTTP_ADDR"); addr != "" {
-		cfg.HTTPAddr = addr
 	}
 	switch tls := os.Getenv("KAFKA_TLS"); tls {
 	case "true":
@@ -50,6 +47,13 @@ func LoadConfig(defaultHTTPAddr string) (Config, error) {
 		env.Reject("KAFKA_USERNAME and KAFKA_PASSWORD must be set together")
 	}
 	return cfg, env.Err()
+}
+
+func httpAddr(fallback string) string {
+	if addr := os.Getenv("HTTP_ADDR"); addr != "" {
+		return addr
+	}
+	return fallback
 }
 
 // Env reads environment variables and collects what is wrong with them.

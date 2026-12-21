@@ -1,0 +1,87 @@
+# The topic has three partitions: a fourth replica would have nothing to read.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-processor
+spec:
+  replicas: 3
+  selector:
+    matchLabels: { app: order-processor }
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  template:
+    metadata:
+      labels: { app: order-processor }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8081"
+    spec:
+      automountServiceAccountToken: false
+      # preStop, then the work in flight, then the export of the last spans.
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: { type: RuntimeDefault }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app: order-processor }
+      containers:
+        - name: order-processor
+          image: order-processor
+          envFrom:
+            - configMapRef: { name: order-processor }
+            - secretRef: { name: order-processor }
+          env:
+            - { name: GOMEMLIMIT, value: 200MiB }
+          ports:
+            - { name: http, containerPort: 8081 }
+          startupProbe:
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe: # the process only: restarting does not repair a database
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 3
+          lifecycle:
+            preStop: # let load balancers notice first
+              sleep: { seconds: 5 }
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: order-processor
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: { app: order-processor }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: order-processor
+spec:
+  podSelector:
+    matchLabels: { app: order-processor }
+  policyTypes: [Ingress]
+  ingress:
+    - from: # only metrics are served here
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: monitoring }
+      ports:
+        - { port: http }
