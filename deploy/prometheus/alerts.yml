@@ -1,0 +1,14 @@
+groups:
+  - name: outbox
+    rules:
+      # Age, not size: a big backlog that drains is fine, an old event is not.
+      - alert: OutboxStalled
+        expr: max(outbox_oldest_pending_event_age_seconds) > 60
+        for: 1m
+        annotations:
+          summary: Order events have not been published for over a minute
+          description: Kafka is unavailable, the relay is down, or an event cannot be published and blocks the ones behind it.
+      - alert: DeadLetters
+        expr: increase(processor_messages_total{result="dead_letter"}[5m]) > 0
+        annotations:
+          summary: Unreadable messages were moved to orders.dlq
