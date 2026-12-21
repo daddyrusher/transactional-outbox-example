@@ -43,7 +43,7 @@ docker compose exec postgres psql -U demo -d processor -c 'SELECT * FROM order_v
 | Заказ и событие появляются вместе или не появляются | одна транзакция | `TestOrderIsNotCreatedWhenItsEventCannotBeRecorded` |
 | Событие не теряется | отметка о публикации только после подтверждения Kafka | `TestRelayLosesNothingWhileBrokerIsDown`, `TestLosingDatabaseMidPublicationRepeatsTheBatch`, `TestOrdersAcceptedDuringKafkaOutageAreDelivered` |
 | События заказа идут по порядку | блокировка строки заказа, один активный relay, ключ `order_id` | `TestOnlyOneReplicaPublishesAtATime`, `TestTopicKeepsTheOrderOfEachOrdersEvents` |
-| Повторная доставка ничего не меняет | inbox в одной транзакции с эффектом | `TestRepeatedEventHasNoFurtherEffect`, `TestRedeliveredTopicChangesNothing` |
+| Повторная доставка ничего не меняет | inbox в одной транзакции с эффектом; записи хранятся дольше, чем сообщения в топике | `TestRepeatedEventHasNoFurtherEffect`, `TestRedeliveredTopicChangesNothing`, `TestInboxForgetsOnlyExpiredEvents` |
 | Запоздалое событие не откатывает заказ | сравнение `version` | `TestLateEventDoesNotRevertOrder` |
 
 **Чего пример не обещает:** однократной доставки. Событие может прийти повторно, поэтому inbox обязателен для каждого получателя. Порядок между разными заказами тоже не определён.
@@ -82,4 +82,4 @@ deploy/               Postgres, Prometheus, Tempo, Grafana
 
 ## Прежде чем нести в production
 
-В пример намеренно не вошли аутентификация и TLS, `Idempotency-Key` для `POST /orders` (повтор запроса клиентом создаст второй заказ), очистка inbox, разбор `orders.dlq`, schema registry и репликация Kafka. Миграции применяются при старте программы, а в production их обычно запускают отдельным шагом.
+В пример намеренно не вошли аутентификация и TLS, `Idempotency-Key` для `POST /orders` (повтор запроса клиентом создаст второй заказ), разбор `orders.dlq`, schema registry и репликация Kafka. Миграции применяются при старте программы, а в production их обычно запускают отдельным шагом.
