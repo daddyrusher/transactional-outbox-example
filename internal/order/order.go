@@ -14,11 +14,18 @@ import (
 // large would block everything behind it in the outbox.
 const maxCustomerIDLength = 100
 
-var ErrInvalid = errors.New("invalid order")
+var (
+	ErrInvalid          = errors.New("invalid order")
+	ErrNotFound         = errors.New("order not found")
+	ErrAlreadyCancelled = errors.New("order is already cancelled")
+)
 
 type Status string
 
-const StatusCreated Status = "created"
+const (
+	StatusCreated   Status = "created"
+	StatusCancelled Status = "cancelled"
+)
 
 type Order struct {
 	ID         uuid.UUID `json:"id"`
@@ -29,7 +36,7 @@ type Order struct {
 	UpdatedAt  time.Time `json:"updated_at"`
 
 	// version grows by one with every change and orders the order's events.
-	version int
+	version int32
 }
 
 func newOrder(customerID string, totalCents int64, now time.Time) (Order, error) {
@@ -54,6 +61,16 @@ func newOrder(customerID string, totalCents int64, now time.Time) (Order, error)
 		UpdatedAt:  now,
 		version:    1,
 	}, nil
+}
+
+func (o *Order) cancel(now time.Time) error {
+	if o.Status == StatusCancelled {
+		return ErrAlreadyCancelled
+	}
+	o.Status = StatusCancelled
+	o.UpdatedAt = now
+	o.version++
+	return nil
 }
 
 type invalidError string
