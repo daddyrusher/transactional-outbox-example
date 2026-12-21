@@ -15,7 +15,7 @@ import (
 
 // SetupTracing installs the global tracer provider and W3C propagation.
 // Spans are exported only when OTEL_EXPORTER_OTLP_ENDPOINT is set. The returned
-// function flushes buffered spans.
+// function exports the remaining spans and stops tracing.
 func SetupTracing(ctx context.Context, serviceName string) (func(context.Context) error, error) {
 	otel.SetTextMapPropagator(propagation.TraceContext{})
 
