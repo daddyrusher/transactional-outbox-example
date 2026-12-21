@@ -1,7 +1,7 @@
 name: transactional-outbox
 
 services:
-  order-service:
+  order-service: &order-service
     build:
       context: .
       args: { PROGRAM: order-service }
@@ -9,7 +9,7 @@ services:
     stop_grace_period: 30s # enough to finish the work in flight
     # No dependency on Kafka: orders are accepted while it is down.
     depends_on:
-      postgres: { condition: service_healthy }
+      order-service-migrate: { condition: service_completed_successfully }
     environment:
       DATABASE_URL: postgres://demo:demo@postgres:5432/orders?sslmode=disable
       KAFKA_BROKERS: kafka:9092
@@ -20,20 +20,36 @@ services:
       OIDC_JWKS_URL: http://oidc:8080/default/jwks
     ports: ["127.0.0.1:8080:8080"]
 
-  order-processor:
+  order-service-migrate:
+    <<: *order-service
+    command: ["migrate"]
+    restart: "no"
+    ports: []
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  order-processor: &order-processor
     build:
       context: .
       args: { PROGRAM: order-processor }
     restart: unless-stopped
     stop_grace_period: 30s # enough to finish the work in flight
     depends_on:
-      postgres: { condition: service_healthy }
+      order-processor-migrate: { condition: service_completed_successfully }
       kafka-topics: { condition: service_completed_successfully }
     environment:
       DATABASE_URL: postgres://demo:demo@postgres:5432/processor?sslmode=disable
       KAFKA_BROKERS: kafka:9092
       OTEL_EXPORTER_OTLP_ENDPOINT: http://tempo:4318
     ports: ["127.0.0.1:8081:8081"]
+
+  order-processor-migrate:
+    <<: *order-processor
+    command: ["migrate"]
+    restart: "no"
+    ports: []
+    depends_on:
+      postgres: { condition: service_healthy }
 
   postgres:
     image: postgres:18.7-alpine
