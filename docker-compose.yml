@@ -1,21 +1,52 @@
 version: '3.8'
 services:
-  kafka:
-    image: bitnami/kafka:4.0.0
-    ports:
-      - "9092:9092"
-      # Контроллер слушает на порту 9093 (используется внутри кластера)
-      - "9093:9093"
+  #  kafka:
+  #    image: bitnami/kafka:4.0.0
+  #    ports:
+  #      - "9092:9092"
+  #      # Контроллер слушает на порту 9093 (используется внутри кластера)
+  #      - "9093:9093"
+  #      # JMX порты для сбора метрик
+  #    environment:
+  #      # Указываем, что нода выполняет роли брокера и контроллера
+  #      KAFKA_CFG_PROCESS_ROLES: broker,controller
+  #      KAFKA_CFG_NODE_ID: 1
+  #      # Формат: id@host:port – для одного контроллера достаточно одной записи
+  #      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+  #      KAFKA_CFG_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+  #      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+  #      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  #      ALLOW_PLAINTEXT_LISTENER: "yes"
+  #    healthcheck:
+  #      test: [ "CMD-SHELL", "kafka-topics.sh --bootstrap-server kafka:9092 --list || exit 1" ]
+  #      interval: 10s
+  #      timeout: 5s
+  #      retries: 5
+  #      start_period: 15s
+  #    networks:
+  #      - mynetwork
+
+  zookeeper:
+    image: bitnami/zookeeper:latest
     environment:
-      # Указываем, что нода выполняет роли брокера и контроллера
-      KAFKA_CFG_PROCESS_ROLES: broker,controller
-      KAFKA_CFG_NODE_ID: 1
-      # Формат: id@host:port – для одного контроллера достаточно одной записи
-      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
-      KAFKA_CFG_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
-      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
-      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      ALLOW_PLAINTEXT_LISTENER: "yes"
+      - ALLOW_ANONYMOUS_LOGIN=yes
+
+  kafka:
+    image: bitnami/kafka:latest
+    environment:
+      - KAFKA_CFG_PROCESS_ROLES=controller,broker
+      - KAFKA_CFG_NODE_ID=1
+      - KAFKA_CFG_CONTROLLER_QUORUM_VOTERS=1@kafka:9093
+      - KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      - KAFKA_CFG_CONTROLLER_LISTENER_NAMES=CONTROLLER
+      - KAFKA_CFG_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093
+      - KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092
+      - ALLOW_PLAINTEXT_LISTENER=yes
+      - KAFKA_JMX_PORT=1099
+      - KAFKA_JMX_HOSTNAME=0.0.0.0
+      - JMX_PORT=1099
+    depends_on:
+      - zookeeper
     healthcheck:
       test: [ "CMD-SHELL", "kafka-topics.sh --bootstrap-server kafka:9092 --list || exit 1" ]
       interval: 10s
@@ -36,6 +67,7 @@ services:
 
   order-service:
     build: ./order-service
+    restart: always
     depends_on:
       postgres:
         condition: service_started
@@ -56,6 +88,7 @@ services:
 
   order-processor:
     build: ./order-processor
+    restart: always
     depends_on:
       kafka:
         condition: service_healthy
@@ -73,6 +106,10 @@ services:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml
     ports:
       - "9090:9090"
+    restart: always
+    depends_on:
+      - kafka
+      - jmx-exporter
 
   grafana:
     image: grafana/grafana:latest
@@ -94,5 +131,42 @@ services:
     depends_on:
       - kafka
 
+  #  jmx-exporter:
+  #    image: bitnami/jmx-exporter:latest
+  #    container_name: jmx_exporter
+  #    command:
+  #      - "5556"
+  #      - exporter.yml
+  #    depends_on:
+  #      kafka:
+  #        condition: service_healthy
+  #    ports:
+  #      - "5556:5556"
+  #    volumes:
+  #      - ./jmx-exporter/config.yaml:/opt/bitnami/jmx-exporter/exporter.yml
+  #    restart: always
+  #    networks:
+  #      - mynetwork
+
+  jmx-exporter:
+    image: bitnami/jmx-exporter:latest
+    command:
+      - "5556"
+      - exporter.yml
+    #    environment:
+    #      - JMX_EXPORTER_CONFIG=/opt/bitnami/jmx-exporter/config.yml
+    volumes:
+      #- ./jmx-exporter/config.yml:/opt/bitnami/jmx-exporter/config.yml
+      - ./jmx-exporter/config.yaml:/opt/bitnami/jmx-exporter/exporter.yml
+    ports:
+      - "5556:5556"
+    depends_on:
+      kafka:
+        condition: service_healthy
+
 volumes:
   pgdata:
+
+networks:
+  mynetwork:
+    driver: bridge
