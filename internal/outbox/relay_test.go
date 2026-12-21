@@ -199,6 +199,33 @@ func TestStandbyTakesOverWhenActiveReplicaStops(t *testing.T) {
 	}
 }
 
+// A frozen process or a vanished host leaves its database session open: as far
+// as Postgres can tell, the replica is just slow.
+func TestStandbyTakesOverFromFrozenReplica(t *testing.T) {
+	t.Parallel()
+	pool, frozen, healthy := testkit.Postgres(t, migrations.Orders()), &broker{}, &broker{}
+	thaw := make(chan struct{})
+	frozen.setFail(func([]outbox.Event) (int, error) { <-thaw; return 0, errors.New("thawed") })
+	cfg := testConfig
+	cfg.PublishTimeout = 100 * time.Millisecond
+	want := appendEvents(t, pool, 1)
+	startRelay(t, pool, frozen, cfg)
+	t.Cleanup(func() { close(thaw) }) // runs before the relay is stopped
+	testkit.Eventually(t, "the first replica holds the lock", func() bool {
+		var held bool
+		if err := pool.QueryRow(context.Background(), `
+			SELECT EXISTS (SELECT FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+				WHERE l.locktype = 'advisory' AND a.datname = current_database() AND a.state = 'idle in transaction')`).Scan(&held); err != nil {
+			t.Fatal(err)
+		}
+		return held
+	})
+
+	startRelay(t, pool, healthy, cfg)
+
+	testkit.Eventually(t, "the standby publishes the event", func() bool { return slices.Equal(healthy.received(), want) })
+}
+
 func TestStoppingRelayFinishesTheBatchInFlight(t *testing.T) {
 	t.Parallel()
 	pool, b := testkit.Postgres(t, migrations.Orders()), &broker{delay: 200 * time.Millisecond}

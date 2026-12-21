@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"strconv"
 	"sync"
 	"time"
 
@@ -107,13 +108,13 @@ func (r *Relay) publishLoop(ctx context.Context) {
 			slog.ErrorContext(ctx, "outbox batch failed, will retry", "error", err)
 			backoff = min(backoff, r.cfg.MaxBackoff)
 			// Jitter keeps replicas from retrying in lockstep.
-			sleep(ctx, backoff/2+rand.N(backoff/2))
+			platform.Sleep(ctx, backoff/2+rand.N(backoff/2))
 			backoff *= 2
 		case n == r.cfg.BatchSize:
 			backoff = initialBackoff // more events are probably waiting
 		default:
 			backoff = initialBackoff
-			sleep(ctx, r.cfg.PollInterval)
+			platform.Sleep(ctx, r.cfg.PollInterval)
 		}
 	}
 }
@@ -122,7 +123,7 @@ func (r *Relay) publishLoop(ctx context.Context) {
 // which is zero if another replica is publishing.
 //
 // The lock lives as long as the transaction. If the database connection breaks
-// mid-publication, or the broker acts on a request after we gave up waiting, the
+// or this process freezes mid-publication, or the broker acts on a request after we gave up waiting, the
 // batch may be published again before the first attempt lands: consumers must
 // tolerate repeated events and events older than the ones they have seen.
 func (r *Relay) publishBatch(ctx context.Context) (int, error) {
@@ -138,6 +139,13 @@ func (r *Relay) publishBatch(ctx context.Context) (int, error) {
 		}
 		if !locked {
 			return nil
+		}
+		// If this process freezes, Postgres ends the session and frees the lock
+		// for another replica. While it is alive, its own deadline comes first.
+		limit := r.cfg.PublishTimeout + databaseTimeout
+		if _, err := tx.Exec(ctx, "SELECT set_config('idle_in_transaction_session_timeout', $1, true)",
+			strconv.FormatInt(limit.Milliseconds(), 10)); err != nil {
+			return fmt.Errorf("limit idle time: %w", err)
 		}
 
 		ids, batch, err := readPending(ctx, tx, r.cfg.BatchSize)
@@ -198,11 +206,4 @@ func (r *Relay) deleteExpired(ctx context.Context) {
 			WHERE published_at < now() - make_interval(secs => $1)
 			LIMIT $2
 			FOR UPDATE SKIP LOCKED)`, r.cfg.Retention, r.cfg.CleanupInterval)
-}
-
-func sleep(ctx context.Context, d time.Duration) {
-	select {
-	case <-ctx.Done():
-	case <-time.After(d):
-	}
 }

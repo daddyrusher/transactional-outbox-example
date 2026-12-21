@@ -27,10 +27,7 @@ func DeleteExpired(ctx context.Context, pool *pgxpool.Pool, query string, retent
 		case err == nil && deleted == expiredBatch:
 			continue // there are probably more
 		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(interval):
-		}
+		Sleep(ctx, interval)
 	}
 }
 

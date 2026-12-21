@@ -8,6 +8,19 @@ groups:
         annotations:
           summary: Order events have not been published for over a minute
           description: Kafka is unavailable or an event cannot be published and blocks the ones behind it.
+      # Without the metric OutboxStalled would stay silent, for example when the
+      # database does not answer.
+      - alert: OutboxNotMeasured
+        expr: absent(outbox_oldest_pending_event_age_seconds)
+        for: 1m
+        annotations:
+          summary: The age of the outbox is unknown
+      - alert: ProcessorStalled
+        expr: increase(processor_retries_total[2m]) > 0
+        for: 3m
+        annotations:
+          summary: order-processor keeps failing on a message
+          description: Its database is unavailable or an event cannot be applied and blocks the ones behind it.
       # A dead service exports no backlog, so OutboxStalled would stay silent.
       - alert: ServiceDown
         expr: up == 0
