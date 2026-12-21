@@ -142,3 +142,63 @@ func TestInvalidOrderIsRejected(t *testing.T) {
 		t.Errorf("rejected requests left %d rows", n)
 	}
 }
+
+func TestCancellingOrderRecordsNextVersion(t *testing.T) {
+	t.Parallel()
+	api, pool := newAPI(t)
+	_, created := post(t, api, "/orders", `{"customer_id":"alice","total_cents":1500}`)
+
+	code, cancelled := post(t, api, "/orders/"+created.ID+"/cancel", "")
+
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+	if want := (orderResponse{created.ID, "alice", 1500, "cancelled"}); cancelled != want {
+		t.Errorf("order = %+v, want %+v", cancelled, want)
+	}
+	events := recordedEvents(t, pool)
+	if len(events) != 2 {
+		t.Fatalf("got %d events, want 2", len(events))
+	}
+	e := events[1]
+	if e.Type != "OrderCancelled" || e.Status != "cancelled" || e.Version != 2 || e.OrderID.String() != created.ID {
+		t.Errorf("unexpected event: %+v", e)
+	}
+}
+
+func TestOnlyOneOfConcurrentCancellationsSucceeds(t *testing.T) {
+	t.Parallel()
+	api, pool := newAPI(t)
+	_, created := post(t, api, "/orders", `{"customer_id":"alice","total_cents":1500}`)
+
+	codes := make(chan int, 8)
+	for range cap(codes) {
+		go func() {
+			rec := httptest.NewRecorder()
+			api.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/orders/"+created.ID+"/cancel", nil))
+			codes <- rec.Code
+		}()
+	}
+
+	got := map[int]int{}
+	for range cap(codes) {
+		got[<-codes]++
+	}
+	if got[http.StatusOK] != 1 || got[http.StatusConflict] != 7 {
+		t.Errorf("responses by status = %v, want one 200 and seven 409", got)
+	}
+	if n := len(recordedEvents(t, pool)); n != 2 {
+		t.Errorf("got %d events, want 2", n)
+	}
+}
+
+func TestCancellingUnknownOrder(t *testing.T) {
+	t.Parallel()
+	api, _ := newAPI(t)
+	if code, _ := post(t, api, "/orders/0193e6f0-0000-7000-8000-000000000000/cancel", ""); code != http.StatusNotFound {
+		t.Errorf("unknown order: status = %d, want 404", code)
+	}
+	if code, _ := post(t, api, "/orders/42/cancel", ""); code != http.StatusNotFound {
+		t.Errorf("malformed id: status = %d, want 404", code)
+	}
+}
