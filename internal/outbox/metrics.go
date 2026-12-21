@@ -30,14 +30,20 @@ func (c backlogCollector) Collect(ch chan<- prometheus.Metric) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	var pending, age float64
-	err := c.pool.QueryRow(ctx, `
-		SELECT count(*)::float8, coalesce(extract(epoch FROM now() - min(created_at)), 0)::float8
-		FROM outbox WHERE published_at IS NULL`).Scan(&pending, &age)
-	if err != nil {
-		ch <- prometheus.NewInvalidMetric(pendingDesc, err)
+	// Two queries, so that a backlog too large to count in time cannot hide its
+	// age, the metric the alert depends on: the age needs a single index lookup.
+	c.collect(ctx, ch, oldestAgeDesc, `
+		SELECT coalesce((
+			SELECT greatest(extract(epoch FROM now() - created_at), 0)
+			FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT 1), 0)::float8`)
+	c.collect(ctx, ch, pendingDesc, "SELECT count(*)::float8 FROM outbox WHERE published_at IS NULL")
+}
+
+func (c backlogCollector) collect(ctx context.Context, ch chan<- prometheus.Metric, desc *prometheus.Desc, query string) {
+	var value float64
+	if err := c.pool.QueryRow(ctx, query).Scan(&value); err != nil {
+		ch <- prometheus.NewInvalidMetric(desc, err)
 		return
 	}
-	ch <- prometheus.MustNewConstMetric(pendingDesc, prometheus.GaugeValue, pending)
-	ch <- prometheus.MustNewConstMetric(oldestAgeDesc, prometheus.GaugeValue, max(age, 0))
+	ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, value)
 }

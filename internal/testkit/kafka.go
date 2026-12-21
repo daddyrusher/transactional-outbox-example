@@ -11,6 +11,7 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/daddyrusher/transactional-outbox-example/internal/orderevent"
@@ -95,6 +96,31 @@ func (b *Broker) CreateTopic(t testing.TB) string {
 		t.Fatalf("create topics: %v", err)
 	}
 	return topic
+}
+
+// Committed returns how many messages of topic the group has committed.
+func (b *Broker) Committed(t testing.TB, group, topic string) int64 {
+	t.Helper()
+	client, err := kgo.NewClient(kgo.SeedBrokers(b.Addr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	var offsets kadm.OffsetResponses
+	Eventually(t, "the group coordinator answers", func() bool { // it starts with the first group
+		offsets, err = kadm.NewClient(client).FetchOffsets(context.Background(), group)
+		if err != nil && !kerr.IsRetriable(err) {
+			t.Fatal(err)
+		}
+		return err == nil
+	})
+	var committed int64
+	offsets.Each(func(o kadm.OffsetResponse) {
+		if o.Topic == topic {
+			committed += max(o.At, 0)
+		}
+	})
+	return committed
 }
 
 // Pause freezes the broker: connections stay open but nothing answers. Tests

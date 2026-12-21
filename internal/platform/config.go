@@ -1,5 +1,6 @@
 // Package platform holds the process plumbing both programs share:
-// configuration, telemetry, database and the operational HTTP endpoints.
+// startup and shutdown, configuration, telemetry, Postgres and Kafka clients,
+// deletion of expired rows and the operational HTTP endpoints.
 package platform
 
 import (

@@ -134,17 +134,21 @@ func TestTopicKeepsTheOrderOfEachOrdersEvents(t *testing.T) {
 	}
 	defer client.Close()
 	last := map[string]int32{}
-	for read := 0; read < 2*orders; {
+	seen := map[uuid.UUID]bool{} // an event may be published again, that is not a wrong order
+	for len(seen) < 2*orders {
 		fetches := client.PollFetches(ctx)
 		if err := fetches.Err0(); err != nil {
 			t.Fatalf("read topic: %v", err)
 		}
 		for _, r := range fetches.Records() {
-			read++
 			e, err := orderevent.Decode(r.Value)
 			if err != nil {
 				t.Fatal(err)
 			}
+			if seen[e.ID] {
+				continue
+			}
+			seen[e.ID] = true
 			if e.Version != last[string(r.Key)]+1 {
 				t.Errorf("order %s: version %d follows %d", r.Key, e.Version, last[string(r.Key)])
 			}
@@ -258,6 +262,45 @@ func TestUnreadableMessageDoesNotBlockTheOnesBehindIt(t *testing.T) {
 	}
 }
 
+func TestOffsetIsCommittedOnlyAfterTheEventIsApplied(t *testing.T) {
+	s := startSystem(t)
+	committed := func() int64 { return s.broker.Committed(t, "main-"+s.topic, s.topic) }
+	s.createOrder(t)
+	testkit.Eventually(t, "the first offset is committed", func() bool { return committed() == 1 })
+	if _, err := s.view.Exec(t.Context(), "ALTER TABLE order_stats ADD CONSTRAINT broken CHECK (events < 2)"); err != nil {
+		t.Fatal(err)
+	}
+
+	s.createOrder(t)
+
+	testkit.Eventually(t, "the event has failed repeatedly", func() bool { return s.metric(t, "processor_retries_total", "") >= 3 })
+	if n := committed(); n != 1 {
+		t.Errorf("%d offsets committed while the second event is not applied, want 1", n)
+	}
+	if _, err := s.view.Exec(t.Context(), "ALTER TABLE order_stats DROP CONSTRAINT broken"); err != nil {
+		t.Fatal(err)
+	}
+	testkit.Eventually(t, "the event is applied and its offset committed", func() bool {
+		return s.count(t, "SELECT count(*) FROM order_view") == 2 && committed() == 2
+	})
+}
+
+func TestUnreadableMessageTooLargeForDeadLettersDoesNotBlock(t *testing.T) {
+	s := startSystem(t)
+	client, err := kgo.NewClient(kgo.SeedBrokers(s.broker.Addr), kgo.ProducerBatchMaxBytes(1_040_000),
+		kgo.ProducerBatchCompression(kgo.NoCompression()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	garbage := []byte(strings.Repeat("x", 1_020_000))
+	if err := client.ProduceSync(t.Context(), &kgo.Record{Topic: s.topic, Value: garbage}).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+
+	testkit.Eventually(t, "the message is set aside", func() bool { return s.metric(t, "processor_messages_total", "dead_letter") == 1 })
+}
+
 func TestConsumerResumesWhereItStopped(t *testing.T) {
 	s := startSystem(t)
 	first := s.createOrder(t)
@@ -289,13 +332,14 @@ func TestRedeliveredTopicChangesNothing(t *testing.T) {
 
 	s.startConsumer(t, "replay")
 
-	testkit.Eventually(t, "every event is delivered again", func() bool { return s.duplicates(t) == orders })
+	testkit.Eventually(t, "every event is delivered again", func() bool { return s.metric(t, "processor_messages_total", "duplicate") >= orders })
 	if n := s.count(t, "SELECT events::int FROM order_stats WHERE event_type = 'OrderCreated'"); n != orders {
 		t.Errorf("counted %d created orders, want %d", n, orders)
 	}
 }
 
-func (s *system) duplicates(t *testing.T) int {
+// metric reads a counter of the consumer; label is empty if it has none.
+func (s *system) metric(t *testing.T, name, label string) int {
 	t.Helper()
 	families, err := s.consumerMetrics.Gather()
 	if err != nil {
@@ -303,7 +347,7 @@ func (s *system) duplicates(t *testing.T) int {
 	}
 	for _, family := range families {
 		for _, metric := range family.GetMetric() {
-			if family.GetName() == "processor_messages_total" && metric.GetLabel()[0].GetValue() == "duplicate" {
+			if family.GetName() == name && (label == "" || metric.GetLabel()[0].GetValue() == label) {
 				return int(metric.GetCounter().GetValue())
 			}
 		}
