@@ -11,14 +11,18 @@ import (
 	"github.com/google/uuid"
 )
 
-// maxCustomerIDLength also bounds the event size: an event Kafka refuses as too
+// Limits on client input also bound the event size: an event Kafka refuses as too
 // large would block everything behind it in the outbox.
-const maxCustomerIDLength = 100
+const (
+	maxCustomerIDLength     = 255 // the longest subject OpenID Connect allows
+	maxIdempotencyKeyLength = 255
+)
 
 var (
 	ErrInvalid          = errors.New("invalid order")
 	ErrNotFound         = errors.New("order not found")
 	ErrAlreadyCancelled = errors.New("order is already cancelled")
+	ErrKeyReused        = errors.New("idempotency key was already used for a different order")
 )
 
 type Status string
@@ -40,12 +44,14 @@ type Order struct {
 	version int32
 }
 
-func newOrder(customerID string, totalCents int64, now time.Time) (Order, error) {
+func newOrder(customerID, idempotencyKey string, totalCents int64, now time.Time) (Order, error) {
 	switch {
 	case customerID == "" || utf8.RuneCountInString(customerID) > maxCustomerIDLength:
-		return Order{}, invalid(fmt.Sprintf("customer_id must be 1 to %d characters long", maxCustomerIDLength))
+		return Order{}, invalid(fmt.Sprintf("customer ID must be 1 to %d characters long", maxCustomerIDLength))
 	case strings.ContainsRune(customerID, 0):
-		return Order{}, invalid("customer_id must not contain null characters")
+		return Order{}, invalid("customer ID must not contain null characters")
+	case idempotencyKey == "" || len(idempotencyKey) > maxIdempotencyKeyLength || !utf8.ValidString(idempotencyKey):
+		return Order{}, invalid(fmt.Sprintf("Idempotency-Key header must be 1 to %d characters long", maxIdempotencyKeyLength))
 	case totalCents <= 0:
 		return Order{}, invalid("total_cents must be positive")
 	}

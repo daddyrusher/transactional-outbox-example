@@ -19,13 +19,19 @@ flowchart LR
 
 ## Запуск
 
-Нужен Docker; для тестов ещё Go 1.27.
+Нужны Docker и `jq`; для тестов ещё Go 1.27.
 
 ```bash
 make up
 
-curl -X POST localhost:8080/orders -d '{"customer_id":"alice","total_cents":1500}'
-curl -X POST localhost:8080/orders/<id>/cancel
+# тестовый провайдер выдаёт токен любому; client_id становится ID клиента
+TOKEN=$(curl -s localhost:8082/default/token -u alice:any \
+  -d grant_type=client_credentials -d scope=orders | jq -r .access_token)
+
+curl -X POST localhost:8080/orders -H "Authorization: Bearer $TOKEN" \
+  -H "Idempotency-Key: $(uuidgen)" -d '{"total_cents":1500}'
+curl localhost:8080/orders/<id> -H "Authorization: Bearer $TOKEN"
+curl -X POST localhost:8080/orders/<id>/cancel -H "Authorization: Bearer $TOKEN"
 
 docker compose exec postgres psql -U demo -d processor -c 'SELECT * FROM order_view'
 ```
@@ -40,6 +46,8 @@ docker compose exec postgres psql -U demo -d processor -c 'SELECT * FROM order_v
 
 | Гарантия | За счёт чего | Тест |
 |---|---|---|
+| Повтор запроса не создаёт второй заказ | уникальный `Idempotency-Key` клиента в строке заказа | `TestConcurrentRepeatsCreateOneOrder` |
+| Клиент видит и отменяет только свои заказы | ID клиента берётся из проверенного JWT | `TestCustomersReachOnlyTheirOwnOrders`, `TestOnlyValidTokensAreAccepted` |
 | Заказ и событие появляются вместе или не появляются | одна транзакция | `TestOrderIsNotCreatedWhenItsEventCannotBeRecorded` |
 | Событие не теряется | отметка о публикации только после подтверждения Kafka | `TestRelayLosesNothingWhileBrokerIsDown`, `TestLosingDatabaseMidPublicationRepeatsTheBatch`, `TestOrdersAcceptedDuringKafkaOutageAreDelivered` |
 | События заказа идут по порядку | блокировка строки заказа, один активный relay, ключ `order_id` | `TestOnlyOneOfConcurrentCancellationsSucceeds`, `TestOnlyOneReplicaPublishesAtATime`, `TestTopicKeepsTheOrderOfEachOrdersEvents` |
@@ -66,6 +74,7 @@ docker compose exec postgres psql -U demo -d processor -c 'SELECT * FROM order_v
 
 ```
 cmd/                  две программы
+internal/auth         проверка JWT
 internal/order        заказы и HTTP API
 internal/outbox       запись события (Append) и публикация (Relay)
 internal/orderevent   контракт события
@@ -81,9 +90,13 @@ deploy/               Postgres, Prometheus, Tempo, Grafana
 
 `make test` поднимает настоящие Postgres и Kafka через testcontainers, `make lint` запускает golangci-lint.
 
+## Производительность
+
+Один relay публикует около 30 000 событий в секунду (Apple Silicon, один брокер в Docker, батч 100), поэтому шардирования здесь нет. С репликацией Kafka и сетью между машинами будет меньше. Замерить у себя: `go test -run '^$' -bench Relay -benchtime 50000x ./internal/e2e`.
+
 ## Прежде чем нести в production
 
-В пример намеренно не вошли аутентификация и TLS, `Idempotency-Key` для `POST /orders` (повтор запроса клиентом создаст второй заказ), разбор `orders.dlq`, schema registry и метрика отставания консьюмера. Миграции применяются при старте программы, а в production их обычно запускают отдельным шагом.
+В пример намеренно не вошли TLS, ограничение частоты запросов по клиентам (его обычно делает gateway), разбор `orders.dlq`, schema registry и метрика отставания консьюмера. Миграции применяются при старте программы, а в production их обычно запускают отдельным шагом.
 
 Что настроить под свою нагрузку:
 
