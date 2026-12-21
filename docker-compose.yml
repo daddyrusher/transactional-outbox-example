@@ -81,6 +81,11 @@ services:
           /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
             --create --if-not-exists --topic $$topic --partitions 3 --replication-factor 1
         done
+        # Kafka deletes whole segments, so a message lives for up to
+        # retention.ms + segment.ms: 7 + 1 days. The inbox of order-processor must
+        # remember events for longer, see InboxRetention.
+        /opt/kafka/bin/kafka-configs.sh --bootstrap-server kafka:9092 \
+          --alter --topic orders --add-config retention.ms=604800000,segment.ms=86400000
 
   tempo:
     image: grafana/tempo:3.1.2
