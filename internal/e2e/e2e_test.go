@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -35,7 +36,8 @@ type system struct {
 	api    http.Handler
 	view   *pgxpool.Pool
 
-	stopConsumer func()
+	stopConsumer    func()
+	consumerMetrics *prometheus.Registry // of the consumer started last
 }
 
 func startSystem(t *testing.T) *system {
@@ -54,30 +56,22 @@ func startSystem(t *testing.T) *system {
 	}
 	t.Cleanup(kafka.Close)
 	cfg := outbox.DefaultConfig()
-	cfg.PollInterval, cfg.BatchTimeout, cfg.MaxBackoff = 20*time.Millisecond, 2*time.Second, 200*time.Millisecond
+	cfg.PollInterval, cfg.PublishTimeout, cfg.MaxBackoff = 20*time.Millisecond, 2*time.Second, 200*time.Millisecond
 	relay := outbox.NewRelay(orders, outbox.NewKafkaPublisher(kafka.Client, s.topic), cfg, prometheus.NewRegistry())
-	runInBackground(t, relay.Run)
-	s.startConsumer(t)
+	testkit.Start(t, relay.Run)
+	s.startConsumer(t, "main")
 	return s
 }
 
-func (s *system) startConsumer(t *testing.T) {
+func (s *system) startConsumer(t *testing.T, group string) {
 	t.Helper()
-	consumer, err := processor.NewConsumer([]string{s.broker.Addr}, "group-"+s.topic, s.topic,
-		processor.NewProjection(s.view), prometheus.NewRegistry())
+	s.consumerMetrics = prometheus.NewRegistry()
+	consumer, err := processor.NewConsumer([]string{s.broker.Addr}, group+"-"+s.topic, s.topic,
+		processor.NewProjection(s.view), s.consumerMetrics)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.stopConsumer = runInBackground(t, consumer.Run)
-}
-
-func runInBackground(t *testing.T, run func(context.Context)) (stop func()) {
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); run(ctx) }()
-	stop = func() { cancel(); <-done }
-	t.Cleanup(stop)
-	return stop
+	s.stopConsumer = testkit.Start(t, consumer.Run)
 }
 
 func (s *system) post(ctx context.Context, t *testing.T, path, body string) (id string) {
@@ -108,17 +102,6 @@ func (s *system) count(t *testing.T, query string, args ...any) int {
 	return n
 }
 
-func eventually(t *testing.T, what string, condition func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(40 * time.Second)
-	for !condition() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting until %s", what)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
 func TestOrdersReachTheProjectionInFinalState(t *testing.T) {
 	s := startSystem(t)
 	const orders = 20
@@ -127,7 +110,7 @@ func TestOrdersReachTheProjectionInFinalState(t *testing.T) {
 		s.post(t.Context(), t, "/orders/"+id+"/cancel", "")
 	}
 
-	eventually(t, "every event is processed", func() bool { return s.count(t, "SELECT count(*) FROM inbox") == 2*orders })
+	testkit.Eventually(t, "every event is processed", func() bool { return s.count(t, "SELECT count(*) FROM inbox") == 2*orders })
 	if n := s.count(t, "SELECT count(*) FROM order_view WHERE status = 'cancelled' AND version = 2"); n != orders {
 		t.Errorf("%d orders are cancelled, want %d", n, orders)
 	}
@@ -173,7 +156,7 @@ func TestTopicKeepsTheOrderOfEachOrdersEvents(t *testing.T) {
 func TestOrdersAcceptedDuringKafkaOutageAreDelivered(t *testing.T) {
 	s := startSystem(t)
 	before := s.createOrder(t)
-	eventually(t, "the system works", func() bool {
+	testkit.Eventually(t, "the system works", func() bool {
 		return s.count(t, "SELECT count(*) FROM order_view WHERE order_id = $1", before) == 1
 	})
 
@@ -187,16 +170,55 @@ func TestOrdersAcceptedDuringKafkaOutageAreDelivered(t *testing.T) {
 	for range 5 {
 		s.createOrder(t)
 	}
-	time.Sleep(3 * time.Second) // longer than the batch timeout: publication fails at least once
+	time.Sleep(3 * time.Second) // longer than the publish timeout: publication fails at least once
 	if n := s.count(t, "SELECT count(*) FROM order_view"); n != 1 {
 		t.Fatalf("%d orders delivered during the outage, want 1", n)
 	}
 	s.broker.Resume(t)
 	resumed = true
 
-	eventually(t, "every order is delivered", func() bool { return s.count(t, "SELECT count(*) FROM order_view") == 6 })
+	testkit.Eventually(t, "every order is delivered", func() bool { return s.count(t, "SELECT count(*) FROM order_view") == 6 })
 	if n := s.count(t, "SELECT events::int FROM order_stats WHERE event_type = 'OrderCreated'"); n != 6 {
 		t.Errorf("counted %d created orders, want 6", n)
+	}
+}
+
+// The broker stops answering after a connection is up, the case in which a
+// client is most tempted to wait forever: the lock must still be released.
+func TestPublishingToFrozenBrokerTimesOut(t *testing.T) {
+	broker := testkit.Kafka(t)
+	topic := broker.CreateTopic(t)
+	kafka, err := platform.NewKafka([]string{broker.Addr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kafka.Close()
+	publisher := outbox.NewKafkaPublisher(kafka.Client, topic)
+	publish := func(timeout time.Duration) error {
+		ctx, cancel := context.WithTimeout(t.Context(), timeout)
+		defer cancel()
+		return publisher.Publish(ctx, []outbox.Event{{ID: uuid.New(), AggregateID: uuid.New(), Payload: []byte(`{}`)}})
+	}
+	if err := publish(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	broker.Pause(t)
+	result := make(chan error, 1)
+	go func() { result <- publish(time.Second) }()
+	select {
+	case err = <-result:
+	case <-time.After(5 * time.Second):
+		err = nil
+		t.Error("publishing outlived its deadline")
+	}
+	broker.Resume(t)
+	if !t.Failed() && err == nil {
+		t.Error("publishing to a frozen broker succeeded")
+	}
+
+	if err := publish(20 * time.Second); err != nil {
+		t.Errorf("publishing after recovery: %v", err)
 	}
 }
 
@@ -218,7 +240,7 @@ func TestUnreadableMessageDoesNotBlockTheOnesBehindIt(t *testing.T) {
 
 	id := s.createOrder(t)
 
-	eventually(t, "the order behind the garbage is delivered", func() bool {
+	testkit.Eventually(t, "the order behind the garbage is delivered", func() bool {
 		return s.count(t, "SELECT count(*) FROM order_view WHERE order_id = $1", id) == 1
 	})
 	dead := 0
@@ -242,16 +264,51 @@ func TestConsumerResumesWhereItStopped(t *testing.T) {
 	delivered := func(id string) func() bool {
 		return func() bool { return s.count(t, "SELECT count(*) FROM order_view WHERE order_id = $1", id) == 1 }
 	}
-	eventually(t, "the first order is delivered", delivered(first))
+	testkit.Eventually(t, "the first order is delivered", delivered(first))
 
 	s.stopConsumer()
 	second := s.createOrder(t)
-	s.startConsumer(t)
+	s.startConsumer(t, "main")
 
-	eventually(t, "the order created meanwhile is delivered", delivered(second))
+	testkit.Eventually(t, "the order created meanwhile is delivered", delivered(second))
 	if n := s.count(t, "SELECT events::int FROM order_stats WHERE event_type = 'OrderCreated'"); n != 2 {
 		t.Errorf("counted %d created orders, want 2", n)
 	}
+}
+
+// A new consumer group reads the topic from the start, as if the first consumer
+// had crashed before committing any offset.
+func TestRedeliveredTopicChangesNothing(t *testing.T) {
+	s := startSystem(t)
+	const orders = 5
+	for range orders {
+		s.createOrder(t)
+	}
+	testkit.Eventually(t, "every order is delivered", func() bool { return s.count(t, "SELECT count(*) FROM order_view") == orders })
+	s.stopConsumer()
+
+	s.startConsumer(t, "replay")
+
+	testkit.Eventually(t, "every event is delivered again", func() bool { return s.duplicates(t) == orders })
+	if n := s.count(t, "SELECT events::int FROM order_stats WHERE event_type = 'OrderCreated'"); n != orders {
+		t.Errorf("counted %d created orders, want %d", n, orders)
+	}
+}
+
+func (s *system) duplicates(t *testing.T) int {
+	t.Helper()
+	families, err := s.consumerMetrics.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		for _, metric := range family.GetMetric() {
+			if family.GetName() == "processor_messages_total" && metric.GetLabel()[0].GetValue() == "duplicate" {
+				return int(metric.GetCounter().GetValue())
+			}
+		}
+	}
+	return 0
 }
 
 func TestTraceSpansTheOutbox(t *testing.T) {
@@ -270,12 +327,15 @@ func TestTraceSpansTheOutbox(t *testing.T) {
 	s.post(ctx, t, "/orders", `{"customer_id":"alice","total_cents":1500}`)
 	request.End()
 
-	eventually(t, "the consumer's span joins the request's trace", func() bool {
+	inTrace := func(suffix string) bool {
 		for _, span := range spans.Ended() {
-			if span.SpanContext().TraceID() == request.SpanContext().TraceID() && strings.HasSuffix(span.Name(), " process") {
+			if span.SpanContext().TraceID() == request.SpanContext().TraceID() && strings.HasSuffix(span.Name(), suffix) {
 				return true
 			}
 		}
 		return false
+	}
+	testkit.Eventually(t, "the relay and the consumer join the request's trace", func() bool {
+		return inTrace(" publish") && inTrace(" process")
 	})
 }

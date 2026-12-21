@@ -21,7 +21,8 @@ func NewProjection(pool *pgxpool.Pool) *Projection {
 }
 
 // Apply applies the effects of e exactly once, however often it is delivered,
-// and reports whether this call was the one. An error means nothing changed.
+// and reports whether this call was the one. After an error it is
+// safe to call it again.
 //
 // Two guards cover two different problems. The inbox stops repeated events. The
 // version stops a late event, seen for the first time, from reverting the order

@@ -6,6 +6,7 @@ services:
       context: .
       args: { PROGRAM: order-service }
     restart: unless-stopped
+    stop_grace_period: 30s # enough to finish the work in flight
     # No dependency on Kafka: orders are accepted while it is down.
     depends_on:
       postgres: { condition: service_healthy }
@@ -20,6 +21,7 @@ services:
       context: .
       args: { PROGRAM: order-processor }
     restart: unless-stopped
+    stop_grace_period: 30s # enough to finish the work in flight
     depends_on:
       postgres: { condition: service_healthy }
       kafka-topics: { condition: service_completed_successfully }

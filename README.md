@@ -41,9 +41,9 @@ docker compose exec postgres psql -U demo -d processor -c 'SELECT * FROM order_v
 | Гарантия | За счёт чего | Тест |
 |---|---|---|
 | Заказ и событие появляются вместе или не появляются | одна транзакция | `TestOrderIsNotCreatedWhenItsEventCannotBeRecorded` |
-| Событие не теряется | отметка о публикации только после подтверждения Kafka | `TestRelayLosesNothingWhileBrokerIsDown`, `TestOrdersAcceptedDuringKafkaOutageAreDelivered` |
+| Событие не теряется | отметка о публикации только после подтверждения Kafka | `TestRelayLosesNothingWhileBrokerIsDown`, `TestLosingDatabaseMidPublicationRepeatsTheBatch`, `TestOrdersAcceptedDuringKafkaOutageAreDelivered` |
 | События заказа идут по порядку | блокировка строки заказа, один активный relay, ключ `order_id` | `TestOnlyOneReplicaPublishesAtATime`, `TestTopicKeepsTheOrderOfEachOrdersEvents` |
-| Повторная доставка ничего не меняет | inbox в одной транзакции с эффектом | `TestRepeatedEventHasNoFurtherEffect` |
+| Повторная доставка ничего не меняет | inbox в одной транзакции с эффектом | `TestRepeatedEventHasNoFurtherEffect`, `TestRedeliveredTopicChangesNothing` |
 | Запоздалое событие не откатывает заказ | сравнение `version` | `TestLateEventDoesNotRevertOrder` |
 
 **Чего пример не обещает:** однократной доставки. Событие может прийти повторно, поэтому inbox обязателен для каждого получателя. Порядок между разными заказами тоже не определён.
@@ -52,12 +52,12 @@ docker compose exec postgres psql -U demo -d processor -c 'SELECT * FROM order_v
 
 | Сбой | Поведение |
 |---|---|
-| Kafka недоступна | заказы принимаются, события копятся в outbox и уходят после восстановления; `/ready` остаётся 200 |
-| Реплика order-service упала | публикацию продолжает другая; часть последнего батча может уйти повторно |
+| Kafka недоступна или зависла | заказы принимаются, события копятся в outbox и уходят после восстановления; `/ready` остаётся 200 |
+| Реплика order-service упала или потеряла БД | публикацию продолжает другая; часть последнего батча может уйти повторно |
 | order-processor упал | после перезапуска продолжает с последнего зафиксированного offset; если он не успел выйти из группы, Kafka ждёт до 45 с |
-| БД order-processor недоступна | сообщение повторяется с растущей паузой, offset не двигается |
+| БД order-processor недоступна | событие обрабатывается заново с растущей паузой, offset не двигается |
 | Сообщение невозможно прочитать | уходит в `orders.dlq`, обработка продолжается |
-| Событие невозможно опубликовать | очередь останавливается, через 2 минуты срабатывает алерт `OutboxStalled` |
+| Событие невозможно опубликовать | публикация останавливается, через 2 минуты срабатывает алерт `OutboxStalled` |
 
 Попробуйте сами: `docker compose stop kafka`, создайте несколько заказов, посмотрите на дашборд и выполните `docker compose start kafka`.
 
@@ -71,6 +71,7 @@ internal/orderevent   контракт события
 internal/processor    consumer и проекция
 internal/platform     конфигурация, трейсинг, подключения
 internal/e2e          сквозные тесты
+internal/testkit      Postgres и Kafka для тестов
 migrations/           схемы двух независимых баз
 deploy/               Postgres, Prometheus, Tempo, Grafana
 ```

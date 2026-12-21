@@ -39,7 +39,8 @@ type Event struct {
 	Version    int32     `json:"version"`
 }
 
-// Decode parses an event and rejects one a consumer could not act on. Unknown
+// Decode parses an event and rejects one that lacks
+// identity, type or state. Unknown
 // fields and types are accepted, so the producer can evolve first.
 func Decode(data []byte) (Event, error) {
 	var e Event
