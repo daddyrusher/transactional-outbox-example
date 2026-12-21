@@ -36,7 +36,7 @@ func run() error {
 		return err
 	}
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
-		return platform.CheckHealth(cfg.HTTPAddr)
+		return platform.CheckHealth(context.Background(), cfg.HTTPAddr)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

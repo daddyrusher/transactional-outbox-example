@@ -104,7 +104,7 @@ func (b *Broker) Resume(t testing.TB) { t.Helper(); b.docker(t, "unpause") }
 
 func (b *Broker) docker(t testing.TB, command string) {
 	t.Helper()
-	if out, err := exec.Command("docker", command, b.container.GetContainerID()).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(context.Background(), "docker", command, b.container.GetContainerID()).CombinedOutput(); err != nil {
 		t.Fatalf("docker %s: %v: %s", command, err, out)
 	}
 }

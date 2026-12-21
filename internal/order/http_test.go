@@ -34,7 +34,7 @@ func newAPI(t *testing.T) (http.Handler, *pgxpool.Pool) {
 func post(t *testing.T, api http.Handler, path, body string) (int, orderResponse) {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	api.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+	api.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body)))
 	var got orderResponse
 	if rec.Code < 300 {
 		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
@@ -175,7 +175,7 @@ func TestOnlyOneOfConcurrentCancellationsSucceeds(t *testing.T) {
 	for range cap(codes) {
 		go func() {
 			rec := httptest.NewRecorder()
-			api.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/orders/"+created.ID+"/cancel", nil))
+			api.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/orders/"+created.ID+"/cancel", nil))
 			codes <- rec.Code
 		}()
 	}

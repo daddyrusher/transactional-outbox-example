@@ -29,7 +29,7 @@ type broker struct {
 	maxActive int
 }
 
-func (b *broker) Publish(ctx context.Context, batch []outbox.Event) error {
+func (b *broker) Publish(_ context.Context, batch []outbox.Event) error {
 	b.mu.Lock()
 	b.attempts++
 	b.active++
