@@ -1,0 +1,28 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# A template: replace every example.com and the image tags.
+namespace: orders
+resources:
+  - ../../base
+  - ingress.yaml
+images:
+  - name: order-service
+    newName: registry.example.com/order-service
+    newTag: v1.0.0
+  - name: order-processor
+    newName: registry.example.com/order-processor
+    newTag: v1.0.0
+configMapGenerator:
+  - name: order-service
+    literals:
+      - KAFKA_BROKERS=kafka-0.example.com:9094,kafka-1.example.com:9094,kafka-2.example.com:9094
+      - KAFKA_TLS=true
+      - OIDC_ISSUER=https://id.example.com/
+      - OIDC_AUDIENCE=orders
+      - OIDC_JWKS_URL=https://id.example.com/.well-known/jwks.json
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector.monitoring:4318
+  - name: order-processor
+    literals:
+      - KAFKA_BROKERS=kafka-0.example.com:9094,kafka-1.example.com:9094,kafka-2.example.com:9094
+      - KAFKA_TLS=true
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector.monitoring:4318

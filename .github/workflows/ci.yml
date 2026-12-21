@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule: # new vulnerabilities appear without any change here
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: read
@@ -36,3 +38,37 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: docker compose build
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # The images hold nothing but the program and CA certificates, so checking
+      # the program, including the Go version it was built with, covers them.
+      - name: Scan the programs inside the images
+        run: |
+          for name in order-service order-processor; do
+            id=$(docker create "transactional-outbox-$name")
+            docker export "$id" | tar x -C "$RUNNER_TEMP" program
+            docker rm "$id"
+            go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -mode=binary "$RUNNER_TEMP/program"
+          done
+
+  vulnerabilities:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  kubernetes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: kubectl kustomize deploy/k8s/overlays/production
+      - run: kubectl kustomize deploy/k8s/overlays/production/migrate
+      - run: ./deploy/k8s/smoke.sh

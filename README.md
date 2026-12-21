@@ -84,6 +84,7 @@ internal/e2e          сквозные тесты
 internal/testkit      Postgres и Kafka для тестов
 migrations/           схемы двух независимых баз
 deploy/               Postgres, Prometheus, Tempo, Grafana
+deploy/k8s/           манифесты Kubernetes и smoke-тест
 ```
 
 Термины описаны в [GLOSSARY.md](GLOSSARY.md), решения и отвергнутые варианты в [docs/adr](docs/adr).
@@ -107,6 +108,28 @@ deploy/               Postgres, Prometheus, Tempo, Grafana
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | куда отправлять трейсы; без неё они не отправляются |
 
 Схему БД обновляет отдельная команда: `order-service migrate`, `order-processor migrate`. Программа не запустится, пока схема старше, чем ей нужно.
+
+## Kubernetes
+
+Манифесты лежат в `deploy/k8s` (Kustomize). Postgres, Kafka и провайдер OIDC внешние. `overlays/production` — заготовка: замените адреса `example.com` и теги образов.
+
+Заранее нужны секреты в namespace `orders`:
+
+| Секрет | Ключи |
+|---|---|
+| `order-service`, `order-processor` | `DATABASE_URL`, при входе по паролю `KAFKA_USERNAME` и `KAFKA_PASSWORD` |
+| `order-service-migrate`, `order-processor-migrate` | `DATABASE_URL` пользователя, которому можно менять схему |
+
+Порядок выкладки: сначала схема, потом программы. Старые реплики работают с новой схемой, поэтому миграции должны быть обратно совместимы.
+
+```sh
+kubectl delete -k deploy/k8s/overlays/production/migrate --ignore-not-found
+kubectl apply -k deploy/k8s/overlays/production/migrate
+kubectl wait -n orders --for=condition=Complete job --all --timeout=5m
+kubectl apply -k deploy/k8s/overlays/production
+```
+
+`make smoke` поднимает временный кластер kind, создаёт 100 заказов во время перезапуска всех подов и проверяет, что каждый дошёл ровно один раз. Другие кластеры он не трогает: у него свой kubeconfig.
 
 ## Прежде чем нести в production
 
