@@ -11,6 +11,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/daddyrusher/transactional-outbox-example/internal/platform"
 )
 
 // advisoryLockID identifies the relay among users of advisory locks in the
@@ -19,8 +21,6 @@ const advisoryLockID = 7_305_811
 
 const (
 	initialBackoff  = 100 * time.Millisecond
-	cleanupBatch    = 1000
-	cleanupDeadline = 10 * time.Second
 	databaseTimeout = 5 * time.Second
 )
 
@@ -93,7 +93,7 @@ func NewRelay(pool *pgxpool.Pool, publisher Publisher, cfg Config, registry prom
 func (r *Relay) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	wg.Go(func() { r.publishLoop(ctx) })
-	wg.Go(func() { r.cleanupLoop(ctx) })
+	wg.Go(func() { r.deleteExpired(ctx) })
 	wg.Wait()
 }
 
@@ -191,34 +191,13 @@ func readPending(ctx context.Context, tx pgx.Tx, limit int) (ids []int64, batch 
 	return ids, batch, rows.Err()
 }
 
-func (r *Relay) cleanupLoop(ctx context.Context) {
-	for ctx.Err() == nil {
-		if err := r.deleteExpired(ctx); err != nil && ctx.Err() == nil {
-			slog.ErrorContext(ctx, "outbox cleanup failed, will retry", "error", err)
-		}
-		sleep(ctx, r.cfg.CleanupInterval)
-	}
-}
-
-// deleteExpired works in small batches to keep locks and WAL bursts short.
-func (r *Relay) deleteExpired(ctx context.Context) error {
-	for {
-		batchCtx, cancel := context.WithTimeout(ctx, cleanupDeadline)
-		tag, err := r.pool.Exec(batchCtx, `
-			DELETE FROM outbox WHERE id IN (
-				SELECT id FROM outbox
-				WHERE published_at < now() - make_interval(secs => $1)
-				LIMIT $2
-				FOR UPDATE SKIP LOCKED)`,
-			r.cfg.Retention.Seconds(), cleanupBatch)
-		cancel()
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() < cleanupBatch {
-			return nil
-		}
-	}
+func (r *Relay) deleteExpired(ctx context.Context) {
+	platform.DeleteExpired(ctx, r.pool, `
+		DELETE FROM outbox WHERE id IN (
+			SELECT id FROM outbox
+			WHERE published_at < now() - make_interval(secs => $1)
+			LIMIT $2
+			FOR UPDATE SKIP LOCKED)`, r.cfg.Retention, r.cfg.CleanupInterval)
 }
 
 func sleep(ctx context.Context, d time.Duration) {
