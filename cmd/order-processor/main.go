@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -13,7 +14,10 @@ import (
 	"github.com/daddyrusher/transactional-outbox-example/migrations"
 )
 
-const consumerGroup = "order-processor"
+const (
+	consumerGroup        = "order-processor"
+	inboxCleanupInterval = time.Hour
+)
 
 func main() {
 	platform.Main(platform.Program{
@@ -35,5 +39,9 @@ func run(ctx context.Context, env platform.Env) error {
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return platform.ServeHTTP(ctx, env.HTTPAddr, mux) })
 	g.Go(func() error { consumer.Run(ctx); return nil })
+	g.Go(func() error {
+		processor.CleanInbox(ctx, env.Pool, processor.InboxRetention, inboxCleanupInterval)
+		return nil
+	})
 	return g.Wait()
 }
