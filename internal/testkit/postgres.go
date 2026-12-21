@@ -43,7 +43,7 @@ func Postgres(t testing.TB, migrations fs.FS) *pgxpool.Pool {
 	if err != nil {
 		t.Fatalf("connect to postgres: %v", err)
 	}
-	defer admin.Close(ctx)
+	defer func() { _ = admin.Close(ctx) }()
 
 	name := "test_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {

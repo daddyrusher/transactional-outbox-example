@@ -9,6 +9,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/daddyrusher/transactional-outbox-example/internal/orderevent"
 	"github.com/daddyrusher/transactional-outbox-example/internal/platform"
@@ -92,16 +93,13 @@ func (c *Consumer) Run(ctx context.Context) {
 // handle retries until the record is dealt with: moving on would lose the event
 // or break ordering. It returns false if ctx was cancelled first.
 func (c *Consumer) handle(ctx context.Context, record *kgo.Record) bool {
-	spanCtx, span := c.kafka.Tracer.WithProcessSpan(record)
+	_, span := c.kafka.Tracer.WithProcessSpan(record)
 	defer span.End()
 
 	backoff := initialBackoff
 	for ctx.Err() == nil {
-		// The span lives in the record's context, cancellation in ctx.
-		attemptCtx, cancel := context.WithTimeout(spanCtx, attemptTimeout)
-		stop := context.AfterFunc(ctx, cancel)
+		attemptCtx, cancel := context.WithTimeout(trace.ContextWithSpan(ctx, span), attemptTimeout)
 		result, err := c.attempt(attemptCtx, record)
-		stop()
 		cancel()
 		if err == nil {
 			c.messages.WithLabelValues(result).Inc()

@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 
@@ -25,9 +26,9 @@ func OpenPostgres(ctx context.Context, url string, migrations fs.FS) (*pgxpool.P
 	return pool, nil
 }
 
-func migrate(ctx context.Context, pool *pgxpool.Pool, migrations fs.FS) error {
+func migrate(ctx context.Context, pool *pgxpool.Pool, migrations fs.FS) (err error) {
 	db := stdlib.OpenDBFromPool(pool)
-	defer db.Close()
+	defer func() { err = errors.Join(err, db.Close()) }()
 
 	locker, err := lock.NewPostgresSessionLocker()
 	if err != nil {

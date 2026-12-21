@@ -1,45 +1,84 @@
-# Order Service with Transactional Outbox
+# Transactional Outbox на Go
 
-This is a production-ready service written in Golang, also instrumented with OpenTelemetry and integrates with Grafana Tempo (for tracing), Prometheus (for metrics), and provides health-check endpoints.
+Сервис меняет данные в Postgres и должен сообщить об этом через Kafka. Записать в обе системы атомарно нельзя: при сбое между двумя записями событие потеряется или расскажет о том, чего не было. Этот пример показывает, как паттерн transactional outbox решает задачу, и проверяет каждую заявленную гарантию тестом на сбой.
 
-## Health Checks
+```mermaid
+flowchart LR
+    client([Клиент]) -->|HTTP| api
+    subgraph order-service
+        api[API] --> tx[(orders + outbox<br/>одна транзакция)]
+        tx --> relay[Relay]
+    end
+    relay -->|ключ = order_id| kafka{{Kafka: orders}}
+    kafka --> consumer
+    subgraph order-processor
+        consumer[Consumer] --> db[(inbox + проекция<br/>одна транзакция)]
+    end
+    consumer -.->|нечитаемое| dlq{{orders.dlq}}
+```
 
-- **Health Check:**  
-  `GET /healthz`  
-  Returns an `OK` status if the service is healthy.
+## Запуск
 
-- **Readiness Check:**  
-  `GET /ready`  
-  Returns an `OK` status if the database is reachable.
-
-## Monitoring URLs
-
-- **Grafana**:  
-  URL: `http://localhost:3000`  
-  Default username/password: `admin/admin`  
-  Dashboards are available for visualizing application performance and metrics.
-
-- **Prometheus**:  
-  URL: `http://localhost:9090`  
-  Prometheus is used for collecting metrics exposed by the service. You can query and visualize these metrics from the Prometheus UI.
-
-- **Grafana Tempo (Tracing)**:  
-  URL: `http://localhost:4318`  
-  Tempo receives tracing data (OTLP protocol) from the service for distributed tracing.
-  
-## Setup Tempo tracing visualization
-- Connect to Grafana admin panel http://localhost:3000
-- Add new data source Tempo - type url http://tempo:3200 into Connection block and check connection
-- Send some queries to `/order`
-- Choose Explore and pick Search query type, you'll see trace history down there
-
-## Test Order Creation
-
-To test the service, you can send a POST request to create an order.
-
-Example:
+Нужен Docker; для тестов ещё Go 1.27.
 
 ```bash
-curl -X POST http://localhost:8080/order \
-  -H "Content-Type: application/json" \
-  -d '{"status": "created"}'
+make up
+
+curl -X POST localhost:8080/orders -d '{"customer_id":"alice","total_cents":1500}'
+curl -X POST localhost:8080/orders/<id>/cancel
+
+docker compose exec postgres psql -U demo -d processor -c 'SELECT * FROM order_view'
+```
+
+| Адрес | Что там |
+|---|---|
+| http://localhost:3000 | Grafana без входа: дашборд «Transactional outbox», трейсы в Explore → Tempo |
+| http://localhost:9090/alerts | алерты Prometheus |
+| http://localhost:8080, http://localhost:8081 | order-service и order-processor: `/healthz`, `/ready`, `/metrics` |
+
+## Гарантии
+
+| Гарантия | За счёт чего | Тест |
+|---|---|---|
+| Заказ и событие появляются вместе или не появляются | одна транзакция | `TestOrderIsNotCreatedWhenItsEventCannotBeRecorded` |
+| Событие не теряется | отметка о публикации только после подтверждения Kafka | `TestRelayLosesNothingWhileBrokerIsDown`, `TestOrdersAcceptedDuringKafkaOutageAreDelivered` |
+| События заказа идут по порядку | блокировка строки заказа, один активный relay, ключ `order_id` | `TestOnlyOneReplicaPublishesAtATime`, `TestTopicKeepsTheOrderOfEachOrdersEvents` |
+| Повторная доставка ничего не меняет | inbox в одной транзакции с эффектом | `TestRepeatedEventHasNoFurtherEffect` |
+| Запоздалое событие не откатывает заказ | сравнение `version` | `TestLateEventDoesNotRevertOrder` |
+
+**Чего пример не обещает:** однократной доставки. Событие может прийти повторно, поэтому inbox обязателен для каждого получателя. Порядок между разными заказами тоже не определён.
+
+## Что происходит при сбоях
+
+| Сбой | Поведение |
+|---|---|
+| Kafka недоступна | заказы принимаются, события копятся в outbox и уходят после восстановления; `/ready` остаётся 200 |
+| Реплика order-service упала | публикацию продолжает другая; часть последнего батча может уйти повторно |
+| order-processor упал | после перезапуска продолжает с последнего зафиксированного offset; если он не успел выйти из группы, Kafka ждёт до 45 с |
+| БД order-processor недоступна | сообщение повторяется с растущей паузой, offset не двигается |
+| Сообщение невозможно прочитать | уходит в `orders.dlq`, обработка продолжается |
+| Событие невозможно опубликовать | очередь останавливается, через 2 минуты срабатывает алерт `OutboxStalled` |
+
+Попробуйте сами: `docker compose stop kafka`, создайте несколько заказов, посмотрите на дашборд и выполните `docker compose start kafka`.
+
+## Устройство
+
+```
+cmd/                  две программы
+internal/order        заказы и HTTP API
+internal/outbox       запись события (Append) и публикация (Relay)
+internal/orderevent   контракт события
+internal/processor    consumer и проекция
+internal/platform     конфигурация, трейсинг, подключения
+internal/e2e          сквозные тесты
+migrations/           схемы двух независимых баз
+deploy/               Postgres, Prometheus, Tempo, Grafana
+```
+
+Термины описаны в [GLOSSARY.md](GLOSSARY.md), решения и отвергнутые варианты в [docs/adr](docs/adr).
+
+`make test` поднимает настоящие Postgres и Kafka через testcontainers, `make lint` запускает golangci-lint.
+
+## Прежде чем нести в production
+
+В пример намеренно не вошли аутентификация и TLS, `Idempotency-Key` для `POST /orders` (повтор запроса клиентом создаст второй заказ), очистка inbox, разбор `orders.dlq`, schema registry и репликация Kafka. Миграции применяются при старте программы, а в production их обычно запускают отдельным шагом.
